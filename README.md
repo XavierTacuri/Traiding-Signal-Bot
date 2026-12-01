@@ -199,6 +199,10 @@ Los resultados dependen de la calidad del histórico, spread, slippage omitido y
 
 `research/` contiene herramientas de investigación (reproducción del baseline, separación in-sample/out-of-sample, walk-forward de parámetros fijos, bootstrap por bloques, diagnóstico del score) que reutilizan el motor de `backtesting/` sin modificarlo. Son estudios manuales, no se ejecutan en CI. Ver `research/README.md` para el detalle, el origen de los datos históricos usados y sus limitaciones.
 
+## Preparación para Windows Server (Fase 7)
+
+`ops/` (supervisor de procesos, backup/restauración SQLite vía la Online Backup API, diagnóstico operativo) y `deploy/windows/` (scripts de instalación, inicio/apagado, actualización y rollback, plantillas de Task Scheduler sin registrar) preparan, sin contratar ni configurar ningún VPS todavía, la futura operación en Windows Server con cuenta demo y seguimiento virtual. No modifican la estrategia, el backtesting ni el watchdog de Fase 5. Ver `deploy/windows/README.md` para el detalle y las limitaciones no validadas sin un VPS real.
+
 ## Limitaciones y advertencia
 
 - La correlación básica solo agrupa exposición USD equivalente; no estima correlaciones estadísticas móviles.
