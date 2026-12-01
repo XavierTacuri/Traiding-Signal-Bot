@@ -30,7 +30,32 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEPLOY_DIR = REPO_ROOT / "deploy" / "windows"
-VENV_PATH = Path(sys.executable).resolve().parent.parent  # .../Scripts/python.exe -> venv root
+
+
+def _resolve_venv_path() -> Path:
+    """Every deploy/windows/*.ps1 script expects ``-VenvPath`` to contain
+    ``Scripts\\python.exe`` (the shape install.ps1 itself creates). Locally
+    that's true of whatever venv is running pytest. It is NOT true on a CI
+    runner using actions/setup-python directly (no venv at all — a bare
+    ``...\\Python\\3.12.10\\x64\\python.exe``, discovered the hard way: this
+    is exactly the Fase 7 CI failure this function fixes), so a minimal
+    venv is created once, inheriting the running interpreter's packages via
+    ``system_site_packages`` rather than reinstalling anything.
+    """
+    executable = Path(sys.executable).resolve()
+    if executable.parent.name.lower() == "scripts":
+        return executable.parent.parent
+
+    import tempfile
+    import venv as venv_module
+
+    stand_in_root = Path(tempfile.gettempdir()) / "phase7_test_venv_standin"
+    if not (stand_in_root / "Scripts" / "python.exe").exists():
+        venv_module.create(stand_in_root, with_pip=False, system_site_packages=True)
+    return stand_in_root
+
+
+VENV_PATH = _resolve_venv_path()
 
 
 def _run_script(script_name: str, args: list[str], *, timeout: int = 60, extra_env: dict | None = None):
