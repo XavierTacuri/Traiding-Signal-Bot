@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-16"?>
+<!--
+  Fase 7 — PLANTILLA, NO REGISTRADA. No se ejecutó schtasks ni
+  Register-ScheduledTask contra ninguna máquina en esta fase.
+
+  Requiere sesión interactiva (ver task-scheduler/README.md): MetaTrader5
+  es una aplicación de escritorio y "Run whether user is logged on or not"
+  (Session 0) no está validado para ella. LogonType=InteractiveToken y
+  RunOnlyIfLoggedOn=true son deliberados, no un descuido.
+
+  Reemplace cada __PLACEHOLDER__ antes de importar manualmente con
+  Task Scheduler (Import Task...). Nunca incluya una contraseña aquí
+  (sección 10/5: "no guardar contraseñas Windows en scripts").
+-->
+<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Trading Signal Bot - worker (Fase 7, plantilla sin registrar). Requiere sesión interactiva por MetaTrader5.</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>__DOMAIN_OR_MACHINE__\__DEDICATED_STANDARD_USER__</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>__DOMAIN_OR_MACHINE__\__DEDICATED_STANDARD_USER__</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>false</AllowHardTerminate>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <!-- "Run only when user is logged on" (vs "whether logged on or not") -->
+    <RunOnlyIfLoggedOn>true</RunOnlyIfLoggedOn>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>powershell.exe</Command>
+      <Arguments>-NoProfile -ExecutionPolicy Bypass -File "__REPO_ROOT__\deploy\windows\start-worker.ps1" -RepoRoot "__REPO_ROOT__"</Arguments>
+      <WorkingDirectory>__REPO_ROOT__</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
