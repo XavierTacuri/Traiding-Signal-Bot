@@ -205,6 +205,18 @@ completada desde una sesión de desarrollo sin Linux.
          (sin tocar la estrategia — `test_phase7_integrity.py` ya protege
          eso por hash).
    - [x] El heartbeat se mantiene `HEALTHY`, no `STARTING` indefinido.
+   - [x] **Hallazgo y corrección**: durante la validación de este punto se
+         observó que el watchdog generaba una alerta falsa justo después
+         de un reinicio del VPS — leía la fila `heartbeats` de la corrida
+         *anterior* al reinicio (ya obsoleta por su sola antigüedad) antes
+         de que el worker nuevo alcanzara a escribir la suya. Corregido en
+         `app/monitoring/watchdog.py:evaluate()` (ver el README raíz,
+         sección "Apagado ordenado en Linux + Wine", y
+         `test/test_watchdog.py`); no es un defecto específico de Wine ni
+         de esta carpeta — aplica igual bajo `deploy/windows/`.
+         **Pendiente**: repetir un reinicio real contra Contabo tras esta
+         corrección para confirmar que la alerta falsa ya no aparece
+         (no verificado todavía contra el VPS con el fix aplicado).
 
 2. **Apagado ordenado real** — reportado OK.
    - [x] `sudo systemctl stop trading-signal-bot-worker` retorna con

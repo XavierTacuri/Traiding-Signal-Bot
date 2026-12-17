@@ -176,6 +176,122 @@ def test_stopping_status_past_the_shutdown_grace_is_still_flagged():
     assert judgments[HEARTBEAT_KEY] is not None
 
 
+# --- Fase 8: reinicio del VPS vs. reinicio aislado del watchdog -----------
+#
+# Bug corregido: un reinicio completo del VPS arranca el worker y el
+# watchdog casi al mismo tiempo, pero la fila `heartbeats` sigue siendo la
+# que escribió la corrida ANTERIOR — su antigüedad por sí sola ya puede
+# superar HEARTBEAT_STALE_AFTER_SECONDS (el VPS estuvo apagado, o el
+# arranque tardó), y antes de esta fase eso se leía como "el worker ya
+# falló", generando una alerta falsa en cada reinicio normal.
+
+def test_vps_reboot_with_a_pre_existing_stale_heartbeat_raises_nothing_during_grace():
+    """Reinicio normal del VPS con heartbeat anterior: la fila es de la
+    corrida previa (su timestamp antecede al arranque de este watchdog) y
+    está obsoleta por sí sola, pero seguimos dentro de
+    WATCHDOG_STARTUP_GRACE_SECONDS — debe tratarse igual que 'aún no hay
+    heartbeat', no como un fallo."""
+    watchdog_started_at = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+    now = watchdog_started_at + timedelta(seconds=5)  # watchdog's very first check
+    stale_previous_run = _heartbeat(
+        status="HEALTHY", recorded_at_utc=watchdog_started_at - timedelta(minutes=10),
+    )
+    judgments = evaluate(stale_previous_run, now, watchdog_started_at,
+                          _config(WATCHDOG_STARTUP_GRACE_SECONDS=300))
+    assert judgments == {}
+
+
+def test_new_instance_first_ever_heartbeat_then_reported_healthy():
+    """Primer heartbeat de una instancia nueva: sin ninguna fila todavía
+    (instalación nueva) dentro de la gracia no genera nada; en cuanto el
+    worker escribe su primer heartbeat real, se evalúa como saludable de
+    inmediato, sin esperar el resto de la ventana de gracia."""
+    watchdog_started_at = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+    config = _config(WATCHDOG_STARTUP_GRACE_SECONDS=300)
+
+    still_initializing = watchdog_started_at + timedelta(seconds=5)
+    assert evaluate(None, still_initializing, watchdog_started_at, config) == {}
+
+    first_heartbeat_at = watchdog_started_at + timedelta(seconds=20)
+    first_heartbeat = _heartbeat(recorded_at_utc=first_heartbeat_at, last_cycle_started_at_utc=None)
+    judgments = evaluate(first_heartbeat, first_heartbeat_at + timedelta(seconds=1),
+                          watchdog_started_at, config)
+    assert judgments[HEARTBEAT_KEY] is None
+
+
+def test_worker_that_never_starts_is_flagged_once_the_grace_window_elapses():
+    """Worker que nunca llega a iniciar: la fila sigue siendo la de la
+    corrida anterior (pre-existente) y la ventana de gracia ya se agotó sin
+    que apareciera ningún heartbeat nuevo — debe alertar, nunca quedar
+    suprimido indefinidamente (sección 5)."""
+    watchdog_started_at = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+    config = _config(WATCHDOG_STARTUP_GRACE_SECONDS=300, HEARTBEAT_STALE_AFTER_SECONDS=180)
+    now = watchdog_started_at + timedelta(seconds=301)  # just past the grace window
+    still_the_old_row = _heartbeat(
+        status="HEALTHY", recorded_at_utc=watchdog_started_at - timedelta(minutes=10),
+    )
+    judgments = evaluate(still_the_old_row, now, watchdog_started_at, config)
+    component, severity, message = judgments[HEARTBEAT_KEY]
+    assert component == "worker" and severity.value == "CRITICAL"
+    assert "obsoleto" in message
+
+
+def test_real_failure_after_a_healthy_post_reboot_heartbeat_is_never_suppressed():
+    """Fallo real después del arranque: el worker SÍ llegó a escribir un
+    heartbeat fresco tras el reinicio (demostró que arrancó bien dentro de
+    la gracia) y luego se detiene de verdad — como esa fila ya no antecede
+    al arranque del watchdog, no hay gracia que aplicar: debe alertar en
+    cuanto se vuelve obsoleta, sin esperar a que termine la ventana."""
+    watchdog_started_at = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+    config = _config(WATCHDOG_STARTUP_GRACE_SECONDS=300, HEARTBEAT_STALE_AFTER_SECONDS=180)
+
+    # Arrancó bien, 10s después del watchdog.
+    post_reboot_recorded_at = watchdog_started_at + timedelta(seconds=10)
+    post_reboot_heartbeat = _heartbeat(status="HEALTHY", recorded_at_utc=post_reboot_recorded_at)
+    # Aún dentro de la ventana de gracia nominal medida desde el arranque
+    # del watchdog (210s <= 300s), pero el worker lleva 200s sin escribir
+    # nada nuevo desde SU propio último heartbeat — una caída real tras un
+    # arranque exitoso, no un arranque lento: no debe suprimirse.
+    now = post_reboot_recorded_at + timedelta(seconds=200)
+    judgments = evaluate(post_reboot_heartbeat, now, watchdog_started_at, config)
+    component, severity, _message = judgments[HEARTBEAT_KEY]
+    assert component == "worker" and severity.value == "CRITICAL"
+
+
+def test_an_isolated_watchdog_restart_with_a_healthy_worker_raises_nothing():
+    """Reinicio aislado del watchdog: el worker nunca dejó de escribir
+    heartbeats (el VPS sigue arriba); solo el proceso watchdog se
+    reinició. Su primera revisión debe reportar inmediatamente que todo
+    está bien, no tratarlo como un arranque que necesita esperar."""
+    watchdog_started_at = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+    now = watchdog_started_at + timedelta(seconds=2)  # watchdog's very first check
+    # The worker's own heartbeat loop kept running independently and wrote
+    # this moments before the watchdog itself restarted.
+    fresh_heartbeat = _heartbeat(status="HEALTHY", recorded_at_utc=watchdog_started_at - timedelta(seconds=5))
+    judgments = evaluate(fresh_heartbeat, now, watchdog_started_at, _config(WATCHDOG_STARTUP_GRACE_SECONDS=300))
+    assert all(verdict is None for verdict in judgments.values())
+
+
+def test_incident_raised_after_grace_expires_is_resolved_once_the_worker_recovers():
+    """Recuperación y resolución del incidente: la alerta que
+    'worker que nunca llega a iniciar' generó se resuelve en cuanto, más
+    tarde, el worker finalmente escribe un heartbeat sano."""
+    watchdog_started_at = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+    config = _config(WATCHDOG_STARTUP_GRACE_SECONDS=300, HEARTBEAT_STALE_AFTER_SECONDS=180)
+    manager = _FakeAlertManager()
+    old_row = _heartbeat(status="HEALTHY", recorded_at_utc=watchdog_started_at - timedelta(minutes=10))
+
+    past_grace = watchdog_started_at + timedelta(seconds=301)
+    apply_judgments(evaluate(old_row, past_grace, watchdog_started_at, config), manager)
+    assert (HEARTBEAT_KEY, "worker", AlertSeverity.CRITICAL) in manager.raised
+
+    recovered_at = past_grace + timedelta(seconds=30)
+    recovered_heartbeat = _heartbeat(status="HEALTHY", recorded_at_utc=recovered_at)
+    apply_judgments(evaluate(recovered_heartbeat, recovered_at + timedelta(seconds=1),
+                              watchdog_started_at, config), manager)
+    assert (HEARTBEAT_KEY,) in manager.resolved
+
+
 # --- Progreso del scanner ---------------------------------------------------
 
 def test_scanner_stuck_cycle_is_flagged_once_past_the_generous_threshold():

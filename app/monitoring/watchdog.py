@@ -124,6 +124,31 @@ def evaluate(
     judgments: dict[str, Judgment] = {}
     age = (now - heartbeat.recorded_at_utc).total_seconds()
     if age > config.HEARTBEAT_STALE_AFTER_SECONDS:
+        # Fase 8: a VPS reboot restarts the worker AND the watchdog at
+        # roughly the same time, but the ``heartbeats`` row is whatever the
+        # PREVIOUS run last wrote — by the time this new watchdog instance
+        # runs its first check, that row's age alone can already exceed
+        # HEARTBEAT_STALE_AFTER_SECONDS (the VPS was down, or boot simply
+        # took a while), which a bare staleness check would misread as the
+        # new worker already having failed. The fix is the same grace this
+        # function already gives a brand-new install with no row at all
+        # (the ``heartbeat is None`` branch above): if this row predates
+        # this watchdog instance's own startup — i.e. it describes a
+        # previous process generation, not this one — give the new worker
+        # up to WATCHDOG_STARTUP_GRACE_SECONDS to write its own fresh
+        # heartbeat before judging it. This is bounded, not a standing
+        # exemption: once a fresh heartbeat exists (recorded after this
+        # watchdog started), age is small and this branch is never
+        # reached again; if the grace window elapses with no fresh
+        # heartbeat, evaluation falls straight through to the normal
+        # critical alert below (section 5: never hide a worker that
+        # genuinely never starts, or that fails once the VPS is already
+        # up and the watchdog has already seen it healthy).
+        heartbeat_predates_this_watchdog = heartbeat.recorded_at_utc <= watchdog_started_at
+        since_watchdog_start = (now - watchdog_started_at).total_seconds()
+        if heartbeat_predates_this_watchdog and since_watchdog_start <= config.WATCHDOG_STARTUP_GRACE_SECONDS:
+            return {}  # same "cannot be judged yet" semantics as the no-heartbeat startup case
+
         shutdown_grace = config.HEARTBEAT_STALE_AFTER_SECONDS + config.WATCHDOG_SHUTDOWN_GRACE_SECONDS
         if heartbeat.status == WorkerStatus.STOPPING and age <= shutdown_grace:
             judgments[HEARTBEAT_KEY] = None  # ordered shutdown in progress, not a failure
