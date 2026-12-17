@@ -153,8 +153,16 @@ class Settings(BaseSettings):
     # El watchdog considera el heartbeat obsoleto más allá de este umbral.
     HEARTBEAT_STALE_AFTER_SECONDS: PositiveInt = 180
     WATCHDOG_CHECK_INTERVAL_SECONDS: PositiveInt = 60
-    # Tiempo tras arrancar el watchdog durante el cual la ausencia total de
-    # heartbeat no genera alerta (el worker puede seguir inicializando MT5).
+    # Tiempo tras arrancar el watchdog durante el cual no se genera alerta
+    # por heartbeat ausente u obsoleto (el worker puede seguir inicializando
+    # MT5). Fase 8: también cubre una fila de heartbeat preexistente (de la
+    # corrida anterior a un reinicio del VPS) cuyo timestamp antecede a este
+    # arranque del watchdog — sin esto, cada reinicio normal generaba una
+    # alerta falsa por la antigüedad de esa fila, antes de que el worker
+    # nuevo alcanzara a escribir la suya propia (ver app/monitoring/
+    # watchdog.py:evaluate()). No aplica a un heartbeat escrito después de
+    # este arranque: una caída real mientras el VPS ya está en marcha sigue
+    # alertando de inmediato.
     WATCHDOG_STARTUP_GRACE_SECONDS: PositiveInt = 300
     # Tiempo tras observar status=STOPPING durante el cual un heartbeat
     # obsoleto se interpreta como apagado ordenado, no como caída.
