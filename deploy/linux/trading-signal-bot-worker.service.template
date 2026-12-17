@@ -1,0 +1,68 @@
+# Fase 8 — PLANTILLA, NO INSTALADA. Nadie copió este archivo a
+# /etc/systemd/system ni ejecutó systemctl daemon-reload/enable/start
+# contra ninguna máquina durante esta fase (sección 12 del encargo: "NO
+# activar automáticamente servicios de producción").
+#
+# Reemplace cada __PLACEHOLDER__, copie el resultado a
+# /etc/systemd/system/trading-signal-bot-worker.service y siga
+# deploy/linux/README.md antes de habilitarlo contra un VPS real.
+#
+# Por qué KillMode=process (el detalle que importa de esta fase): si
+# systemd alguna vez necesita intervenir más allá de ExecStop (ExecStop
+# agotó su propio timeout interno), el modo por defecto
+# (KillMode=control-group) enviaría esa señal a TODOS los procesos del
+# cgroup de esta unidad — lo que podría incluir a wineserver si fue
+# arrancado como hijo de este mismo ExecStart. KillMode=process confina
+# cualquier señal que el propio systemd envíe al PID exacto que registró
+# como MAINPID, nunca a wineserver ni a MT5.exe (sección 5: "No cierre
+# globalmente wineserver" / "No termine procesos de MT5"). stop-worker.sh
+# (el ExecStop de abajo) respeta la misma regla por sí mismo, sin depender
+# de esta directiva.
+[Unit]
+Description=Trading Signal Bot - worker (Wine, Fase 8: apagado ordenado)
+After=network-online.target
+Wants=network-online.target
+# Deliberadamente sin dependencia de ninguna unidad de MT5: el terminal
+# MT5 se asume iniciado y supervisado por separado (ver README, "Supuestos
+# sobre MT5") — este worker solo se conecta a él como cliente, nunca lo
+# arranca ni lo detiene.
+
+[Service]
+Type=simple
+User=__SERVICE_USER__
+WorkingDirectory=__REPO_ROOT__
+EnvironmentFile=-__ENV_FILE__
+Environment=WINEPREFIX=__WINEPREFIX__
+Environment=WINEARCH=win64
+Environment=STOP_REQUEST_FILE=__REPO_ROOT__/ops_state/worker.stop
+Environment=STOP_TIMEOUT_SECONDS=60
+
+# Limpia, antes de arrancar, cualquier solicitud de parada residual de una
+# corrida anterior (sección 5). Redundante con el propio main.py
+# (app/core/stop_request.StopRequest.clear(), ejecutado al inicio de
+# _run() antes de empezar a sondear) — se mantiene aquí también como una
+# segunda capa barata, nunca como la única garantía.
+ExecStartPre=/bin/sh -c 'rm -f "$STOP_REQUEST_FILE"'
+
+ExecStart=__WINE_BINARY__ __VENV_PYTHON_WINDOWS_PATH__ main.py
+
+# $MAINPID: sustitución propia de systemd (no una variable de entorno) con
+# el PID exacto que systemd registró para esta unidad — el mismo PID que
+# aloja el proceso python.exe de Windows bajo Wine.
+ExecStop=__REPO_ROOT__/deploy/linux/stop-worker.sh $MAINPID
+
+# Debe ser mayor que STOP_TIMEOUT_SECONDS más el margen que stop-worker.sh
+# necesita para su propio fallback en dos etapas (SIGTERM, 5s, SIGKILL,
+# 2s) — de lo contrario systemd podría intervenir él mismo antes de que
+# stop-worker.sh termine su secuencia.
+TimeoutStopSec=90
+KillMode=process
+
+Restart=on-failure
+RestartSec=10
+
+StandardOutput=append:__REPO_ROOT__/logs/worker-stdout.log
+StandardError=append:__REPO_ROOT__/logs/worker-stderr.log
+
+[Install]
+WantedBy=multi-user.target

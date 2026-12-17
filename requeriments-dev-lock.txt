@@ -6,6 +6,15 @@
 # Fecha: 2026-11-19 | Verificado: pip check sin conflictos, pytest 73/73,
 # ruff All checks passed!, pip-audit sin vulnerabilidades conocidas.
 # No editar a mano; regenerar con: python -m pip freeze (en un venv de requeriments-dev.txt)
+#
+# Actualización 2026-12-16 (Fase 8, corrección de CI): filelock 4.2.12 ->
+# 4.3.0 — pip-audit reportaba 30 CVE (CVE-2026-144333 a CVE-2026-144404)
+# contra 4.2.12, todas corregidas en 4.3.0. Sin cambio de ninguna otra
+# dependencia (filelock no tiene dependientes directos declarados en este
+# lock; solo CacheControl, usado por pip-audit, lo trae como backend de
+# caché opcional). Reverificado: pip check sin conflictos, pytest 495/495,
+# ruff All checks passed!, compileall sin errores, pip-audit sin
+# vulnerabilidades conocidas.
 annotated-types==0.8.0
 anyio==4.16.0
 boolean.py==5.0
@@ -15,7 +24,7 @@ charset-normalizer==3.5.2
 colorama==0.4.6
 cyclonedx-python-lib==11.12.0
 defusedxml==0.7.1
-filelock==4.2.12
+filelock==4.3.0
 h11==0.16.0
 httpcore==1.0.9
 httpx==0.28.1

@@ -28,4 +28,8 @@ logs/
 *.db-shm
 data/
 
+# Fase 7/8: estado en tiempo de ejecución de ops.supervisor/ops.process_lock
+# y el archivo de solicitud de parada de Fase 8 (STOP_REQUEST_FILE)
+ops_state/
+
 .idea/
