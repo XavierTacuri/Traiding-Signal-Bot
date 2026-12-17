@@ -203,6 +203,10 @@ Los resultados dependen de la calidad del histórico, spread, slippage omitido y
 
 `ops/` (supervisor de procesos, backup/restauración SQLite vía la Online Backup API, diagnóstico operativo) y `deploy/windows/` (scripts de instalación, inicio/apagado, actualización y rollback, plantillas de Task Scheduler sin registrar) preparan, sin contratar ni configurar ningún VPS todavía, la futura operación en Windows Server con cuenta demo y seguimiento virtual. No modifican la estrategia, el backtesting ni el watchdog de Fase 5. Ver `deploy/windows/README.md` para el detalle y las limitaciones no validadas sin un VPS real.
 
+## Apagado ordenado en Linux + Wine (Fase 8)
+
+`deploy/linux/` prepara una ruta de despliegue alternativa: el mismo `main.py` ejecutado bajo Wine en Ubuntu 24.04, administrado por `systemd`. Corrige un defecto concreto de esa combinación: bajo Wine, el `SIGTERM` que `systemctl stop` entrega es consumido por el propio runtime de Wine antes de llegar al manejador de señales de CPython, así que el worker terminaba sin pasar por su rutina de apagado ordenado (sin `STOPPING`, sin liberar MT5/SQLite de forma explícita) aunque `systemd` reportara `Result=success`. La corrección es un archivo de solicitud de parada (`app/core/stop_request.py`, sondeado por `main.py` y escrito por `deploy/linux/stop-worker.sh` como `ExecStop`), que reutiliza íntegramente la rutina de cierre existente (scanner, heartbeat, MT5, SQLite) sin duplicarla. No modifica la estrategia, `deploy/windows/` ni el watchdog de Fase 5. Ver `deploy/linux/README.md` para el detalle, por qué nunca se toca `wineserver`/MT5, y el checklist de validación pendiente contra un VPS real.
+
 ## Limitaciones y advertencia
 
 - La correlación básica solo agrupa exposición USD equivalente; no estima correlaciones estadísticas móviles.

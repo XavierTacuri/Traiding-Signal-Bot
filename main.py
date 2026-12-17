@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 
 from app.core.config import settings
 from app.core.logger import add_rotating_file_handler, logger
+from app.core.stop_request import StopRequest
 from app.monitoring.daily_summary import DailySummaryService
 from app.monitoring.heartbeat_repository import HeartbeatRepository
 from app.monitoring.heartbeat_service import HeartbeatService
@@ -27,6 +28,24 @@ async def _notify_lifecycle_event(message: str) -> None:
         logger.info("lifecycle | notificación no enviada: %s", exc)
 
 
+async def _watch_stop_request(stop_request: StopRequest, stop_event: asyncio.Event, poll_seconds: float) -> None:
+    """Fase 8: poll ``stop_request`` for the one shutdown trigger guaranteed
+    to reach this loop when main.py runs as a Windows python.exe hosted by
+    Wine on Linux under systemd — see app/core/stop_request.py for why the
+    SIGTERM-based path below cannot be relied on there. Sets the same
+    stop_event the signal handlers set, so the rest of _run() needs no
+    separate shutdown path for this trigger."""
+    while not stop_event.is_set():
+        if stop_request.is_requested():
+            logger.info(
+                "Solicitud de apagado detectada en %s; iniciando apagado ordenado...",
+                stop_request.path,
+            )
+            stop_event.set()
+            return
+        await asyncio.sleep(poll_seconds)
+
+
 async def _run() -> None:
     """Run the scanner until a shutdown signal arrives, then release MT5.
 
@@ -36,6 +55,12 @@ async def _run() -> None:
     external process termination — only Ctrl+C/SIGBREAK/console-close reliably
     reach a Python process there; SIGTERM is still registered best-effort for
     parity when running under Linux/containers.
+
+    Linux+Wine note (Fase 8): neither of the above reliably reaches this
+    process when it runs as a Windows python.exe hosted by Wine under
+    systemd — see app/core/stop_request.py. ``stop_request`` is the
+    mechanism that does: a plain file, polled by ``_watch_stop_request``,
+    written by deploy/linux/stop-worker.sh (systemd's ExecStop).
     """
     add_rotating_file_handler(
         logger, "logs/trading_bot.log",
@@ -56,6 +81,15 @@ async def _run() -> None:
             signal.signal(signal_number, lambda *_args, name=signal_name: _request_stop(name))
         except (ValueError, OSError):  # pragma: no cover - platform without this signal
             logger.debug("No se pudo instalar un manejador para %s en esta plataforma", signal_name)
+
+    # Fase 8: descarta cualquier solicitud de parada residual de una corrida
+    # anterior ANTES de empezar a sondearla — de lo contrario un archivo que
+    # sobrevivió a un apagado no confirmado (o restaurado por accidente)
+    # detendría este arranque de inmediato (section 5 del encargo). Solo se
+    # limpia aquí (no se crea la tarea de sondeo todavía) para que un fallo
+    # de database.initialize() más abajo no deje una tarea sin cancelar.
+    stop_request = StopRequest(settings.STOP_REQUEST_FILE)
+    stop_request.clear()
 
     # Fase 4: aplica migraciones y recupera setups/señales/outbox persistidos
     # antes de aceptar el primer ciclo de escaneo. Un fallo aquí (esquema
@@ -84,6 +118,10 @@ async def _run() -> None:
 
     scanner_task = asyncio.create_task(run_scanner(), name="scanner")
     stop_wait_task = asyncio.create_task(stop_event.wait(), name="stop_wait")
+    stop_request_task = asyncio.create_task(
+        _watch_stop_request(stop_request, stop_event, settings.STOP_REQUEST_POLL_SECONDS),
+        name="stop_request_watch",
+    )
     try:
         await asyncio.wait({scanner_task, stop_wait_task}, return_when=asyncio.FIRST_COMPLETED)
         if not scanner_task.done():
@@ -97,6 +135,12 @@ async def _run() -> None:
     finally:
         if not stop_wait_task.done():
             stop_wait_task.cancel()
+        if not stop_request_task.done():
+            stop_request_task.cancel()
+            try:
+                await stop_request_task
+            except asyncio.CancelledError:
+                pass
         # Mark STOPPING and write one last heartbeat immediately (not
         # waiting for the next periodic tick) so the watchdog sees an
         # ordered shutdown instead of inferring an unexplained crash
@@ -123,6 +167,10 @@ async def _run() -> None:
             )
         await get_default_connection().shutdown()
         await database.close()
+        # Drains the request this run acted on (if any) so a future start
+        # never has to rely solely on its own startup-time clear() against
+        # a file this same process could otherwise leave behind.
+        stop_request.clear()
         logger.info("Recursos liberados. Apagado ordenado completado.")
 
 

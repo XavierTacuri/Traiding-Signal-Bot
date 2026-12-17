@@ -167,6 +167,25 @@ class Settings(BaseSettings):
     DAILY_SUMMARY_TIME: time = time(7, 0)
     DAILY_SUMMARY_TIMEZONE: str = "UTC"
 
+    # ==============================
+    # Apagado ordenado bajo Wine/systemd (Fase 8)
+    # ==============================
+    # Ruta (relativa al directorio de trabajo del proceso, igual que
+    # DATABASE_PATH) de un archivo de solicitud de parada. Necesario porque,
+    # bajo Wine, una señal Unix (SIGTERM) enviada al PID que aloja el
+    # proceso python.exe de Windows es consumida por el propio runtime de
+    # Wine antes de llegar al manejador de señales de CPython (ver
+    # app/core/stop_request.py): systemctl stop termina el proceso con
+    # Result=success, pero sin pasar por _run()'s ordered-shutdown path.
+    # Un archivo plano, en cambio, se puede sondear desde dentro del propio
+    # proceso sin depender de esa traducción de señales.
+    STOP_REQUEST_FILE: str = "ops_state/worker.stop"
+    # Cada cuánto main.py sondea STOP_REQUEST_FILE. Debe ser corto frente al
+    # timeout de ExecStop en el unit de systemd (deploy/linux/*.service.template)
+    # para que la detección del archivo nunca sea el cuello de botella del
+    # apagado ordenado.
+    STOP_REQUEST_POLL_SECONDS: PositiveFloat = 2.0
+
     @field_validator("FOREX_PAIRS")
     @classmethod
     def validate_forex_pairs(cls, pairs: list[str]) -> list[str]:

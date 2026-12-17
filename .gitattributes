@@ -1,0 +1,6 @@
+# Fase 8: deploy/linux/*.sh must keep LF line endings regardless of a
+# contributor's local core.autocrlf — a CRLF shebang line
+# ('#!/usr/bin/env bash\r') fails to execute on the real Ubuntu target
+# this phase is for ("bad interpreter" or a cryptic syntax error on the
+# first line).
+*.sh text eol=lf
