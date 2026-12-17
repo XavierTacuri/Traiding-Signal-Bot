@@ -74,6 +74,31 @@ igual de nativamente — por eso Fase 7 sí necesitó `ops/`).
   sesión gráfica (Xvfb/VNC) activa. Esto requiere el VPS real de Fase 8 —
   ver el checklist de validación más abajo.
 
+## Endurecimiento preventivo de `stop-worker.sh` frente a `$MAINPID` inválido o vacío
+
+Auditoría preventiva (ningún incidente observado en Contabo): `systemd`
+puede invocar `ExecStop=` con `$MAINPID` ya vacío — por ejemplo si el
+worker ya había terminado (crash, `kill` externo) entre que `systemd` lo
+nota y ejecuta `ExecStop`. `stop-worker.sh` ahora distingue explícitamente
+tres casos, todos registrados en el log, ninguno escribe nunca el archivo
+de solicitud de parada ni envía una señal salvo que haya encontrado un PID
+real, vivo y autorizado:
+
+1. **`$MAINPID` vacío o ausente** — nada que detener; `exit 0`, sin señal,
+   sin archivo.
+2. **PID inválido o peligroso** — `0` (señalizaría el grupo de procesos de
+   este mismo script), `1` (init/systemd), negativo (en `kill(1)`, un PID
+   negativo significa "todo el grupo de procesos", no un proceso
+   individual), o no numérico — se rechaza explícitamente, `exit 1`, sin
+   señal, sin archivo. Cada llamada a `kill` usa además `--` antes del PID
+   (`kill -TERM -- "$PID"`) como segunda capa de defensa contra esa misma
+   interpretación de grupo de procesos.
+3. **PID real pero ya muerto** (comportamiento preexistente, sin cambios) —
+   `exit 0`, sin señal, sin archivo.
+
+Ver `test/test_deploy_linux_scripts.py` para la cobertura de cada caso
+contra procesos sustitutos desechables (nunca Wine ni MT5 reales).
+
 ## Por qué nunca se toca wineserver ni MT5.exe (sección 5)
 
 Dos capas independientes, cualquiera de las dos basta por sí sola:
@@ -162,60 +187,76 @@ volver atrás. Si el `.env` real llegó a declarar `STOP_REQUEST_FILE`/
 `STOP_REQUEST_POLL_SECONDS` explícitamente, son ignoradas sin error por
 `extra="ignore"` en una versión de `main.py` anterior a esta fase.
 
-## Checklist de validación contra el VPS real de Contabo (no ejecutado en esta fase)
+## Checklist de validación contra el VPS real de Contabo
 
-Nada de lo siguiente se demostró contra una máquina real; es la secuencia
-exacta que Fase 8 pide validar antes de confiar en este despliegue.
+Los puntos 1-5 fueron reportados como validados por el operador contra el
+VPS real de Contabo (2026-12-17) — **esta sesión de desarrollo no tiene
+acceso a ese VPS y no los ejecutó ni los presenció directamente**; quedan
+marcados según lo reportado, no como algo verificado aquí. El punto 6
+(recuperación automática) es el foco de esta sub-fase y permanece
+explícitamente pendiente de un VPS real: nada en este repositorio
+puede ejecutar `systemd` de verdad, así que esa prueba no puede declararse
+completada desde una sesión de desarrollo sin Linux.
 
-1. **Arranque normal**
-   - [ ] `systemctl start trading-signal-bot-worker` deja la unidad en
+1. **Arranque normal** — reportado OK.
+   - [x] `systemctl start trading-signal-bot-worker` deja la unidad en
          `active (running)` (`systemctl status`).
-   - [ ] `journalctl -u ...` muestra el ciclo de escaneo H1/M15 avanzando
+   - [x] `journalctl -u ...` muestra el ciclo de escaneo H1/M15 avanzando
          (sin tocar la estrategia — `test_phase7_integrity.py` ya protege
          eso por hash).
-   - [ ] El heartbeat (`ops/diagnostics.py` o una consulta directa a
-         `data/signals.db`) se mantiene `HEALTHY`, no `STARTING` indefinido.
+   - [x] El heartbeat se mantiene `HEALTHY`, no `STARTING` indefinido.
 
-2. **Apagado ordenado real**
-   - [ ] `sudo systemctl stop trading-signal-bot-worker` retorna con
+2. **Apagado ordenado real** — reportado OK.
+   - [x] `sudo systemctl stop trading-signal-bot-worker` retorna con
          código 0 en un tiempo razonable (bien por debajo de
          `TimeoutStopSec=90`).
-   - [ ] El log muestra "Solicitud de apagado detectada en ..." (o la
-         línea de señal, si Wine sí llegó a entregarla en esa máquina
-         concreta) seguido de "Recursos liberados. Apagado ordenado
-         completado."
-   - [ ] La fila de heartbeat en SQLite quedó en `STOPPING` (no
-         `HEALTHY` ni `STARTING`) — verificable con
-         `python -m ops.diagnostics` o una consulta SQL directa de
-         solo lectura.
-   - [ ] `PRAGMA integrity_check` sobre `data/signals.db` reporta `ok`
-         inmediatamente después del apagado (la Online Backup API de
-         `ops/sqlite_backup.py`, sin modificar, sirve para esto sin
-         copiar el archivo en caliente).
+   - [x] El log muestra la solicitud de apagado (señal o archivo) seguida
+         de "Recursos liberados. Apagado ordenado completado."
+   - [x] La fila de heartbeat en SQLite quedó en `STOPPING`.
+   - [x] `PRAGMA integrity_check` sobre `data/signals.db` reporta `ok`
+         inmediatamente después del apagado.
 
-3. **Sin procesos residuales**
-   - [ ] `ps aux | grep python.exe` (o `wine python.exe`) no muestra el
-         proceso del worker tras el apagado.
-   - [ ] `ps aux | grep -i mt5` (o el nombre del ejecutable del terminal)
-         **sigue mostrando** el proceso de MT5 — el apagado del worker no
-         debe haberlo afectado.
-   - [ ] `ps aux | grep wineserver` — si `wineserver` seguía vivo antes
-         del apagado del worker (por el `WINEPREFIX` compartido con MT5),
-         **sigue vivo después** también.
+3. **Sin procesos residuales** — reportado OK.
+   - [x] No queda proceso del worker tras el apagado.
+   - [x] MT5 permanece activo — el apagado del worker no lo afectó.
 
-4. **Reinicio tras una parada normal**
-   - [ ] `sudo systemctl start trading-signal-bot-worker` inmediatamente
-         después de un `stop` confirmado arranca con normalidad — sin
-         detenerse de inmediato por un archivo de solicitud residual
-         (`ls ops_state/worker.stop` debe no existir entre un `stop` y el
-         siguiente `start`).
+4. **Reinicio tras una parada normal** — reportado OK.
+   - [x] `sudo systemctl start trading-signal-bot-worker` inmediatamente
+         después de un `stop` confirmado arranca con normalidad, sin
+         rastro de un archivo de solicitud residual.
 
-5. **Timeout y fallo de apagado (simulado, no esperado en operación normal)**
-   - [ ] Con el worker colgado deliberadamente (p. ej. un breakpoint o un
-         `kill -STOP` temporal sobre el PID, revertido después), confirmar
-         que `stop-worker.sh` agota `STOP_TIMEOUT_SECONDS`, escala a
+5. **Timeout y fallo de apagado (simulado)**
+   - [ ] Con el worker colgado deliberadamente, confirmar que
+         `stop-worker.sh` agota `STOP_TIMEOUT_SECONDS`, escala a
          `SIGTERM` y luego `SIGKILL` **solo sobre ese PID**, y que
-         `wineserver`/MT5 siguen sin verse afectados.
+         `wineserver`/MT5 siguen sin verse afectados. (Cubierto por
+         `test/test_deploy_linux_scripts.py` contra procesos sustitutos;
+         no repetido contra el worker real bajo Wine.)
+
+6. **Recuperación automática ante fallos (foco de esta sub-fase — PENDIENTE, no validado)**
+   - [ ] Matar el worker de forma inesperada (`kill -KILL` directo sobre
+         el PID real, **nunca** vía `stop-worker.sh` — esto simula un
+         crash, no un apagado solicitado) y confirmar que `systemd`
+         reinicia la unidad tras `RestartSec=30`, no antes ni nunca.
+   - [ ] Confirmar que el reinicio automático arranca limpio: sin
+         `ops_state/worker.stop` residual (nada debería haberlo escrito —
+         la terminación fue un crash, no una solicitud de parada) y con
+         heartbeat volviendo a `STARTING`→`HEALTHY`.
+   - [ ] Forzar 5 caídas seguidas dentro de una ventana de 600s y
+         confirmar que `systemd` deja de reiniciar (`StartLimitBurst=5`,
+         `StartLimitIntervalSec=600`) en vez de entrar en un ciclo
+         infinito — `systemctl status` debe mostrar la unidad en
+         `failed`, requiriendo intervención manual
+         (`systemctl reset-failed` + `start`).
+   - [ ] Confirmar en los logs de `systemd`/`journalctl` que, si
+         `ExecStop=` llegó a ejecutarse con `$MAINPID` vacío durante
+         cualquiera de estas caídas (el worker ya muerto antes de que
+         `systemd` corriera `ExecStop`), `stop-worker.sh` lo registra y
+         termina sin error, sin intentar ninguna señal — ver la sección
+         de endurecimiento de `$MAINPID` arriba.
+   - [ ] Confirmar que `wineserver`/MT5 permanecen activos durante todo
+         el ciclo de caída/reinicio (igual que en el punto 3, pero bajo
+         una terminación real, no un apagado solicitado).
 
 ## Qué se verificó en esta fase (sin VPS real)
 
@@ -229,13 +270,16 @@ exacta que Fase 8 pide validar antes de confiar en este despliegue.
   arranque nuevo, y un reinicio inmediato tras una parada normal funciona.
 - `test/test_deploy_linux_scripts.py`: sintaxis de `stop-worker.sh`
   (`bash -n`), estructura mínima requerida del `.service.template`
-  (`KillMode=process`, `ExecStop=`, ausencia de cualquier `pkill`/
-  `wineserver -k`/`taskkill`), y un ensayo funcional de `stop-worker.sh`
-  contra procesos sustitutos (nunca Wine ni MT5 reales): el camino feliz
-  (el proceso sustituto sale solo al ver el sentinel) y el camino de
-  timeout (un proceso que ignora el sentinel, confirmando que el script
-  escala SIGTERM→SIGKILL solo sobre el PID exacto que se le dio, nunca
-  más allá).
+  (`KillMode=process`, `ExecStop=`, `RestartSec=30`,
+  `StartLimitIntervalSec=600`, `StartLimitBurst=5`, ausencia de cualquier
+  `pkill`/`wineserver -k`/`taskkill`), y un ensayo funcional de
+  `stop-worker.sh` contra procesos sustitutos (nunca Wine ni MT5 reales):
+  el camino feliz, idempotencia sobre un archivo ya existente, el camino
+  de timeout (escala SIGTERM→SIGKILL solo sobre el PID exacto, nunca más
+  allá, con un decoy que sobrevive sin tocarse), `$MAINPID` vacío o
+  ausente, PIDs inválidos (`0`, `1`, negativos, no numéricos) rechazados
+  sin señal ni archivo, y una terminación inesperada (el proceso muere por
+  una señal externa, no por el sentinel, mientras el script espera).
 
 ## Qué NO se demuestra todavía
 
@@ -248,6 +292,16 @@ exacta que Fase 8 pide validar antes de confiar en este despliegue.
   indefinida en ese VPS.
 - Cualquier medición real de CPU/RAM/disco contra Contabo — use
   `ops/diagnostics.py` (Fase 7, sin modificar) una vez desplegado.
+- **La recuperación automática ante fallos reales** (punto 6 del
+  checklist): que `systemd` efectivamente reinicie la unidad tras
+  `RestartSec=30` ante un crash real, que `StartLimitBurst=5`/
+  `StartLimitIntervalSec=600` corten un ciclo de caídas repetidas, y que
+  el endurecimiento de `stop-worker.sh` frente a `$MAINPID` vacío/inválido
+  se comporte igual bajo un `systemd`/Wine reales que bajo los procesos
+  sustitutos de esta suite de pruebas. **No se declara validada** — solo
+  el timeout/fallo de apagado (punto 5) y el resto del checklist (puntos
+  1-4) fueron reportados como probados en Contabo, no la recuperación
+  automática en sí.
 
 Como en Fase 7: nada de esto se asume como válido hasta ejecutarse contra
 el VPS real, y el checklist de arriba es exactamente lo que falta por

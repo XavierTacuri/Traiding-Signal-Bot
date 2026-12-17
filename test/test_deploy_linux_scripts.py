@@ -73,6 +73,11 @@ SERVICE_TEMPLATE_TEXT = (DEPLOY_DIR / "trading-signal-bot-worker.service.templat
     "Type=simple", "ExecStart=", "ExecStop=", "ExecStartPre=",
     "KillMode=process", "TimeoutStopSec=", "WorkingDirectory=",
     "Restart=on-failure", "$MAINPID",
+    # Validated against Contabo (section: "reinicio automático compatible
+    # con systemd") — a bounded restart budget, never an infinite
+    # crash loop, with enough settle time for Wine/wineserver/MT5
+    # between attempts.
+    "RestartSec=30", "StartLimitIntervalSec=600", "StartLimitBurst=5",
 ])
 def test_service_template_declares_required_directives(required: str):
     assert required in SERVICE_TEMPLATE_TEXT
@@ -203,3 +208,81 @@ echo "EXIT_CODE=$?"
     assert "ya no existe" in result.stdout
     # Never written: a PID that is already gone needs no stop request at all.
     assert not (tmp_path / "worker.stop").exists()
+
+
+def test_stop_worker_does_nothing_when_mainpid_is_empty(tmp_path):
+    """systemd can invoke ExecStop with $MAINPID already empty — e.g. the
+    worker crashed/exited on its own between systemd noticing and running
+    ExecStop. Must log the event, exit 0 (nothing to do, not an error),
+    never send any signal, and never create the stop-request file."""
+    stop_file = (tmp_path / "worker.stop").as_posix()
+    env = _env(stop_file, "5")
+    script = """
+bash deploy/linux/stop-worker.sh ""
+echo "EXIT_CODE=$?"
+"""
+    result = _run_stop_worker_scenario(script, env=env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "EXIT_CODE=0" in result.stdout
+    assert "MAINPID" in result.stdout
+    assert "SIGTERM" not in result.stdout
+    assert "SIGKILL" not in result.stdout
+    assert not (tmp_path / "worker.stop").exists()
+
+
+def test_stop_worker_does_nothing_when_mainpid_is_missing_entirely(tmp_path):
+    """Same guarantee when the argument is omitted outright, not just
+    empty — some systemd versions may drop the token rather than pass an
+    empty string."""
+    stop_file = (tmp_path / "worker.stop").as_posix()
+    env = _env(stop_file, "5")
+    script = """
+bash deploy/linux/stop-worker.sh
+echo "EXIT_CODE=$?"
+"""
+    result = _run_stop_worker_scenario(script, env=env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "EXIT_CODE=0" in result.stdout
+    assert not (tmp_path / "worker.stop").exists()
+
+
+@pytest.mark.parametrize("invalid_pid", ["0", "1", "-1", "-123", "abc", "12abc", "1.5"])
+def test_stop_worker_rejects_invalid_pids_without_signalling_or_writing_the_file(tmp_path, invalid_pid: str):
+    """Section 3: reject PID 0 (would signal this script's own process
+    group), PID 1 (init/systemd), negative PIDs (process-group signalling
+    in kill(1)) and non-numeric garbage — all without ever calling kill
+    or touching the stop-request sentinel."""
+    stop_file = (tmp_path / "worker.stop").as_posix()
+    env = _env(stop_file, "5")
+    script = f"""
+bash deploy/linux/stop-worker.sh "{invalid_pid}"
+echo "EXIT_CODE=$?"
+"""
+    result = _run_stop_worker_scenario(script, env=env)
+    assert "EXIT_CODE=1" in result.stdout, result.stdout + result.stderr
+    assert "ERROR" in result.stdout
+    assert "SIGTERM" not in result.stdout
+    assert "SIGKILL" not in result.stdout
+    assert not (tmp_path / "worker.stop").exists()
+
+
+def test_stop_worker_handles_an_unexpected_termination_while_waiting(tmp_path):
+    """'Terminación inesperada': the target process is killed by something
+    other than the stop-request file (e.g. an out-of-memory kill, a crash)
+    while stop-worker.sh is in its wait loop. Must be detected as an
+    ordinary confirmed exit, never treated as a timeout/escalation."""
+    stop_file = (tmp_path / "worker.stop").as_posix()
+    env = _env(stop_file, "30")
+    script = """
+sleep 120 &
+PID=$!
+( sleep 0.3; kill -KILL "$PID" 2>/dev/null ) &
+bash deploy/linux/stop-worker.sh "$PID"
+echo "EXIT_CODE=$?"
+"""
+    result = _run_stop_worker_scenario(script, env=env, timeout=15)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "EXIT_CODE=0" in result.stdout
+    assert "apagado ordenado confirmado" in result.stdout
+    assert "SIGTERM" not in result.stdout
+    assert "SIGKILL" not in result.stdout

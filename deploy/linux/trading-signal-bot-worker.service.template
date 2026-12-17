@@ -26,6 +26,14 @@ Wants=network-online.target
 # MT5 se asume iniciado y supervisado por separado (ver README, "Supuestos
 # sobre MT5") — este worker solo se conecta a él como cliente, nunca lo
 # arranca ni lo detiene.
+#
+# Límite de reinicios acotado (validado contra Contabo): como máximo 5
+# reinicios en una ventana de 600s antes de que systemd deje de reiniciar
+# la unidad por sí solo (pasa a "failed", nunca un ciclo infinito de
+# arranque/caída). RestartSec=30 da tiempo de sobra a que Wine/wineserver
+# y la conexión a MT5 se asienten entre un intento y el siguiente.
+StartLimitIntervalSec=600
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -59,7 +67,7 @@ TimeoutStopSec=90
 KillMode=process
 
 Restart=on-failure
-RestartSec=10
+RestartSec=30
 
 StandardOutput=append:__REPO_ROOT__/logs/worker-stdout.log
 StandardError=append:__REPO_ROOT__/logs/worker-stderr.log
