@@ -20,7 +20,14 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 _EXPECTED_SHA256 = {
-    "backtesting/backtesting.py": "19f7fbba6e0e03a6dac2e0324c589be6ffa21ed12cd57cf112014c0e9b074726",
+    # Fase 8 (normalización horaria del broker MT5, ver
+    # docs/mt5-time-normalization.md): load_mt5_data() ahora construye
+    # MarketDataService con normalize_broker_time=False explícito, más un
+    # comentario explicando por qué. No cambia ningún comportamiento en
+    # tiempo de ejecución (es el mismo valor por defecto implícito que tenía
+    # antes de que esa bandera existiera) — reviewed y deliberado, por eso se
+    # actualiza este hash en vez de dejar fallar la prueba.
+    "backtesting/backtesting.py": "3b25007ef79c4d82921d8c015039ff3edf53c66a93f604e0df7d554239c772e2",
     "app/services/strategy_service.py": "11642bd226f6a508280e2dc963f26b05a7247883a6123f287679603188189def",
     "app/services/indicator_service.py": "3ac258ae083cdd09a6054898f9cb9b6b4cadc7444dc7945b63ca893c8c8ae872",
 }

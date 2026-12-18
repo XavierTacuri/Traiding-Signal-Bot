@@ -274,7 +274,14 @@ def load_mt5_data(
     pairs: Sequence[str], start: datetime, end: datetime, lower_timeframe: str,
     higher_timeframe: str, mt5_module: Any = mt5,
 ) -> dict[str, HistoricalData]:
-    market = MarketDataService(mt5_module=mt5_module, initialize=True)
+    # normalize_broker_time=False: deliberately keeps the backtester's existing
+    # (unconverted) candle timestamps. The Fase 8 broker-clock correction
+    # (app/services/broker_time.py) measures the *current* live offset, which
+    # cannot be assumed to hold for an arbitrary historical range spanning
+    # past daylight-saving transitions; applying it here would silently
+    # change backtest results relative to prior walk-forward validation. See
+    # docs/mt5-time-normalization.md for this documented limitation.
+    market = MarketDataService(mt5_module=mt5_module, initialize=True, normalize_broker_time=False)
     warmup_start = start - timedelta(days=30)
     loaded: dict[str, HistoricalData] = {}
     try:

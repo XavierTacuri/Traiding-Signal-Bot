@@ -56,7 +56,12 @@ class FakeMT5:
 def service() -> SignalService:
     from app.services.market_data_service import MarketDataService
     config = Settings(_env_file=None)
-    market = MarketDataService(FakeMT5(), initialize=False)
+    # Fase 8: estas pruebas cubren el pipeline de SignalService (dedup,
+    # frescura, enrutamiento por MT5ConnectionManager), no la normalización
+    # horaria del broker (ver test_broker_time.py y
+    # test_market_data_service.py para esa cobertura dedicada) — FakeMT5 aquí
+    # no provee tick.time, así que se desactiva para mantener el alcance.
+    market = MarketDataService(FakeMT5(), initialize=False, normalize_broker_time=False)
     # Fixed clock matching FakeMT5's bar baseline so the Fase 3 freshness
     # validation (real last-bar age vs now) does not reject fixture data whose
     # timestamps are anchored to 2026-01-01 regardless of when tests run.
@@ -90,7 +95,12 @@ async def test_build_signal_rejects_insufficient_historical_bars():
     truncated history."""
     from app.services.market_data_service import MarketDataService
     config = Settings(_env_file=None, LOWER_TIMEFRAME_BARS=400)  # FakeMT5 only has 300 M15 bars
-    market = MarketDataService(FakeMT5(), initialize=False)
+    # Fase 8: estas pruebas cubren el pipeline de SignalService (dedup,
+    # frescura, enrutamiento por MT5ConnectionManager), no la normalización
+    # horaria del broker (ver test_broker_time.py y
+    # test_market_data_service.py para esa cobertura dedicada) — FakeMT5 aquí
+    # no provee tick.time, así que se desactiva para mantener el alcance.
+    market = MarketDataService(FakeMT5(), initialize=False, normalize_broker_time=False)
     fixed_now = datetime(2026, 1, 1, tzinfo=UTC)
     instance = SignalService(market_data_service=market, config=config, clock=lambda: fixed_now)
     with pytest.raises(InvalidMarketDataError, match="insuficientes"):
@@ -104,7 +114,12 @@ async def test_build_signal_rejects_stale_closed_bars_on_a_normal_trading_day():
     produces a signal from old candles."""
     from app.services.market_data_service import MarketDataService
     config = Settings(_env_file=None)
-    market = MarketDataService(FakeMT5(), initialize=False)
+    # Fase 8: estas pruebas cubren el pipeline de SignalService (dedup,
+    # frescura, enrutamiento por MT5ConnectionManager), no la normalización
+    # horaria del broker (ver test_broker_time.py y
+    # test_market_data_service.py para esa cobertura dedicada) — FakeMT5 aquí
+    # no provee tick.time, así que se desactiva para mantener el alcance.
+    market = MarketDataService(FakeMT5(), initialize=False, normalize_broker_time=False)
     # 2026-01-01 is a Thursday: ten hours later is still a normal trading day,
     # yet far beyond the M15/H1 staleness tolerance for data anchored at 00:00.
     stale_clock = datetime(2026, 1, 1, tzinfo=UTC) + timedelta(hours=10)
@@ -128,7 +143,12 @@ async def test_build_signal_routes_every_mt5_call_through_the_injected_connectio
             return func(*args)
 
     config = Settings(_env_file=None)
-    market = MarketDataService(FakeMT5(), initialize=False)
+    # Fase 8: estas pruebas cubren el pipeline de SignalService (dedup,
+    # frescura, enrutamiento por MT5ConnectionManager), no la normalización
+    # horaria del broker (ver test_broker_time.py y
+    # test_market_data_service.py para esa cobertura dedicada) — FakeMT5 aquí
+    # no provee tick.time, así que se desactiva para mantener el alcance.
+    market = MarketDataService(FakeMT5(), initialize=False, normalize_broker_time=False)
     connection = RecordingConnection()
     fixed_now = datetime(2026, 1, 1, tzinfo=UTC)
     instance = SignalService(market_data_service=market, config=config,

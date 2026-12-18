@@ -10,6 +10,7 @@ from app.repositories.outbox_repository import SQLiteOutboxRepository
 from app.repositories.setup_repository import SQLiteSetupRepository
 from app.repositories.signal_repository import SQLiteSignalRepository
 from app.schemas.signal_schema import SignalSchema
+from app.services.broker_time import BrokerClockError
 from app.services.correlation_service import CorrelationService
 from app.services.market_data_validation import (
     InvalidMarketDataError,
@@ -147,6 +148,12 @@ async def scan_once() -> list[SignalSchema]:
             except InvalidMarketDataError as exc:
                 runtime_state.signal_rejected()
                 logger.info("%s | signal_rejected_invalid_data | %s", pair, exc)
+            except BrokerClockError as exc:
+                # Fase 8: desfase horario del broker desconocido/no verificable
+                # (ver app/services/broker_time.py) — nunca se genera una señal
+                # con un reloj no confiable; se reintenta en el próximo ciclo.
+                runtime_state.signal_rejected()
+                logger.info("%s | signal_rejected_unreliable_clock | %s", pair, exc)
             except (RuntimeError, ValueError, KeyError, TypeError):
                 logger.exception("%s | scan_failed", pair)
             if settings.PAIR_DELAY_SECONDS:
