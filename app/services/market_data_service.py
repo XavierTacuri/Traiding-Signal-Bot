@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
@@ -8,7 +9,8 @@ from typing import Any
 import MetaTrader5 as mt5
 import pandas as pd
 
-from app.core.config import FOREX_PAIRS
+from app.core.config import FOREX_PAIRS, Settings, settings
+from app.services.broker_time import BrokerClock, BrokerClockError
 
 TIMEFRAMES = {"M15": mt5.TIMEFRAME_M15, "H1": mt5.TIMEFRAME_H1}
 TIMEFRAME_DELTAS = {"M15": timedelta(minutes=15), "H1": timedelta(hours=1)}
@@ -36,10 +38,71 @@ def normalize_price(value: float | Decimal, digits: int) -> Decimal:
     return Decimal(str(value)).quantize(quantum, rounding=ROUND_HALF_UP)
 
 class MarketDataService:
-    def __init__(self, mt5_module: Any = mt5, initialize: bool = True) -> None:
+    def __init__(
+        self,
+        mt5_module: Any = mt5,
+        initialize: bool = True,
+        *,
+        config: Settings = settings,
+        normalize_broker_time: bool = True,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        """``normalize_broker_time`` gates the Fase 8 broker-clock correction
+        (app/services/broker_time.py). It defaults to True for the live
+        trading path (production and every unit test exercising it as such).
+
+        The backtester (backtesting/backtesting.py) deliberately constructs
+        this with it set to False: the live offset measured *now* cannot be
+        assumed to hold for an arbitrary historical range spanning past
+        daylight-saving transitions, so retroactively "fixing" historical
+        candle times would silently change backtest results relative to the
+        walk-forward validation already done against the old (unconverted)
+        timestamps — see docs/mt5-time-normalization.md for the documented
+        limitation. This flag exists precisely so that decision stays
+        explicit and reviewable at each call site, not implicit.
+        """
         self.mt5 = mt5_module
         if initialize and not self.mt5.initialize():
             raise RuntimeError(f"Error al conectar MT5: {self.mt5.last_error()}")
+        self.config = config
+        self._now = clock or (lambda: datetime.now(UTC))
+        self._normalize_broker_time = normalize_broker_time
+        self._broker_clock = BrokerClock(config, clock=self._now) if normalize_broker_time else None
+
+    def _ensure_time_calibrated(self, broker_symbol: str) -> None:
+        """Bootstrap/refresh the broker-clock calibration before converting
+        a batch of candle timestamps. A no-op once a recent-enough
+        calibration already exists (see MT5_TIME_OFFSET_RECALIBRATE_SECONDS):
+        get_symbol_snapshot already recalibrates opportunistically on every
+        call, so in steady state this rarely needs its own extra MT5 call."""
+        assert self._broker_clock is not None
+        if not self._broker_clock.needs_recalibration():
+            return
+        tick = self.mt5.symbol_info_tick(broker_symbol)
+        raw_time = getattr(tick, "time", None) if tick is not None else None
+        if raw_time is None:
+            if self._broker_clock.is_calibrated:
+                return
+            raise BrokerClockError(
+                f"No se pudo calibrar el desfase horario del broker: sin tick disponible "
+                f"para {broker_symbol}"
+            )
+        self._broker_clock.observe_tick(raw_time)
+
+    def _to_utc_series(self, raw_epoch: pd.Series) -> pd.Series:
+        """Vectorized app/services/broker_time.py conversion for a column of
+        raw MT5 epoch seconds, plus the same future-timestamp rejection
+        ``BrokerClock.to_utc`` applies one value at a time."""
+        assert self._broker_clock is not None
+        converted = pd.to_datetime(raw_epoch - self._broker_clock.offset_seconds, unit="s", utc=True)
+        cutoff = self._now() + timedelta(seconds=self.config.MT5_MAX_FUTURE_SKEW_SECONDS)
+        if (converted > cutoff).any():
+            latest = converted.max()
+            raise BrokerClockError(
+                f"Vela(s) con timestamp normalizado futuro respecto a now={self._now().isoformat()} "
+                f"(mas reciente: {latest.isoformat()}); se descartan en vez de usarse"
+            )
+        return converted
 
     @staticmethod
     def validate_pair(pair: str) -> str:
@@ -80,7 +143,11 @@ class MarketDataService:
         if rates is None or len(rates) == 0:
             raise RuntimeError(f"No se obtuvieron velas cerradas para {broker_symbol} {timeframe}")
         frame = pd.DataFrame(rates)
-        frame["time"] = pd.to_datetime(frame["time"], unit="s", utc=True)
+        if self._normalize_broker_time:
+            self._ensure_time_calibrated(broker_symbol)
+            frame["time"] = self._to_utc_series(frame["time"])
+        else:
+            frame["time"] = pd.to_datetime(frame["time"], unit="s", utc=True)
         frame.attrs["broker_symbol"] = broker_symbol
         return frame.sort_values("time").drop_duplicates("time").reset_index(drop=True)
 
@@ -115,11 +182,15 @@ class MarketDataService:
         if rates is None or len(rates) == 0:
             raise RuntimeError(f"No se obtuvieron velas históricas para {broker_symbol} {name}")
         frame = pd.DataFrame(rates)
-        frame["time"] = pd.to_datetime(frame["time"], unit="s", utc=True)
+        if self._normalize_broker_time:
+            self._ensure_time_calibrated(broker_symbol)
+            frame["time"] = self._to_utc_series(frame["time"])
+        else:
+            frame["time"] = pd.to_datetime(frame["time"], unit="s", utc=True)
         numeric = ["open", "high", "low", "close"]
         frame[numeric] = frame[numeric].apply(pd.to_numeric, errors="coerce")
         frame = frame.dropna(subset=["time", *numeric]).sort_values("time").drop_duplicates("time")
-        cutoff = (now or datetime.now(UTC)).astimezone(UTC)
+        cutoff = (now or self._now()).astimezone(UTC)
         closed = frame[frame["time"] + TIMEFRAME_DELTAS[name] <= cutoff].reset_index(drop=True)
         if closed.empty:
             raise RuntimeError(f"No hay velas cerradas para {broker_symbol} {name}")
@@ -139,7 +210,13 @@ class MarketDataService:
         if point <= 0 or bid <= 0 or ask <= 0 or ask < bid:
             raise RuntimeError(f"Datos bid/ask inválidos para {broker_symbol}")
         raw_time = getattr(tick, "time", None)
-        tick_time = datetime.fromtimestamp(raw_time, tz=UTC) if raw_time is not None else None
+        if raw_time is None:
+            tick_time = None
+        elif self._normalize_broker_time:
+            self._broker_clock.observe_tick(raw_time)
+            tick_time = self._broker_clock.to_utc(raw_time)
+        else:
+            tick_time = datetime.fromtimestamp(raw_time, tz=UTC)
         return SymbolSnapshot(logical, broker_symbol, bid, ask, point, digits, tick_time)
 
     def get_market_data(self, pair: str, timeframe: int, count: int = 200) -> pd.DataFrame:

@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.schemas.signal_schema import SignalSchema
+from app.services.broker_time import BrokerClockError
 from app.services.market_data_validation import (
     InvalidMarketDataError,
     StaleMarketDataError,
@@ -136,6 +137,29 @@ async def test_stale_and_invalid_market_data_are_logged_distinctly_and_do_not_ab
     result = await scanner.scan_once()
 
     assert service.called == ["EURUSD", "GBPUSD", "USDJPY"]
+    assert result == []
+
+
+@pytest.mark.asyncio
+async def test_unreliable_broker_clock_is_logged_distinctly_and_does_not_abort_the_cycle(monkeypatch):
+    """Fase 8: un desfase horario del broker desconocido/no verificable (ver
+    app/services/broker_time.py) se rechaza igual que datos obsoletos o
+    inválidos — nunca como una excepción inesperada que detenga el ciclo."""
+    class _OkConnection:
+        async def ensure_connected(self):
+            return None
+
+    monkeypatch.setattr(scanner, "connection", _OkConnection())
+    service = _PairScriptedSignalService({
+        "EURUSD": BrokerClockError("desfase horario desconocido"),
+        "GBPUSD": _hold("GBPUSD"),
+    })
+    monkeypatch.setattr(scanner, "signal_service", service)
+    monkeypatch.setattr(scanner, "settings", _settings(["EURUSD", "GBPUSD"]))
+
+    result = await scanner.scan_once()
+
+    assert service.called == ["EURUSD", "GBPUSD"]
     assert result == []
 
 

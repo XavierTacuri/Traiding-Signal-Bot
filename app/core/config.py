@@ -113,6 +113,42 @@ class Settings(BaseSettings):
     MT5_STALE_BAR_AGE_MULTIPLIER: float = Field(default=3.0, ge=1.0)
 
     # ==============================
+    # Normalización horaria del broker MT5 (Fase 8)
+    # ==============================
+    # MT5 reporta ticks/velas como epoch, pero generado por el reloj del
+    # servidor de trading del broker (no necesariamente UTC). Ver
+    # app/services/broker_time.py y docs/mt5-time-normalization.md para el
+    # informe completo del incidente (desfase +7200s observado en producción).
+    #
+    # None (por defecto): el offset se mide automáticamente comparando un
+    # tick en vivo contra el reloj del propio proceso; se reajusta solo tras
+    # un cambio de horario de verano, sin tocar esta configuración.
+    # Si se fija un valor, se usa como autoritativo pero igual se contrasta
+    # contra cada medición en vivo disponible (ver MT5_BROKER_UTC_OFFSET_
+    # TOLERANCE_SECONDS): un valor desactualizado tras un cambio de DST se
+    # detecta en vez de aplicarse ciegamente.
+    MT5_BROKER_UTC_OFFSET_SECONDS: int | None = None
+    # Rango de offsets UTC plausibles (cualquier huso horario real del mundo),
+    # usado para descartar una muestra de calibración implausible (p. ej. una
+    # cotización congelada de fin de semana) sin tratarla como el nuevo offset.
+    MT5_BROKER_UTC_OFFSET_MIN_SECONDS: int = -12 * 3600
+    MT5_BROKER_UTC_OFFSET_MAX_SECONDS: int = 14 * 3600
+    # Diferencia máxima tolerada entre el offset configurado y el medido en
+    # vivo antes de tratarlo como desconocido (bloqueo seguro). Debe ser menor
+    # que una hora (cambio típico de DST) para detectar ese caso, pero mayor
+    # que el bucket de redondeo de 900s para no disparar por ruido normal.
+    MT5_BROKER_UTC_OFFSET_TOLERANCE_SECONDS: PositiveInt = 1800
+    # Cada cuánto se vuelve a medir el offset a partir de un tick en vivo
+    # (además de cada vez que haya uno disponible de forma oportunista). Corto
+    # frente a una transición de horario de verano para que el bot se
+    # autoajuste en minutos, no en el siguiente despliegue.
+    MT5_TIME_OFFSET_RECALIBRATE_SECONDS: PositiveInt = 900
+    # Un timestamp ya normalizado que aún así quede en el futuro respecto a
+    # "ahora" más allá de esta tolerancia se trata como inválido: un offset
+    # mal calibrado o un dato corrupto del broker suele manifestarse así.
+    MT5_MAX_FUTURE_SKEW_SECONDS: PositiveInt = 60
+
+    # ==============================
     # Persistencia y seguimiento virtual (Fase 4)
     # ==============================
     # Ruta del archivo SQLite local. Relativa al directorio de trabajo del
@@ -273,6 +309,28 @@ class Settings(BaseSettings):
             raise ValueError(
                 "ALERT_COOLDOWN_SECONDS no puede ser menor que WATCHDOG_CHECK_INTERVAL_SECONDS "
                 "(de lo contrario cada revisión reenviaría la misma alerta)"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def validate_broker_time_shape(self) -> Settings:
+        """Ver app/services/broker_time.py: el offset del reloj del broker
+        nunca se fija a ciegas, pero su configuración sí debe ser internamente
+        consistente para que la calibración automática/verificación en vivo
+        tengan sentido (brief Fase 8, sección de diseño)."""
+        if self.MT5_BROKER_UTC_OFFSET_MIN_SECONDS >= self.MT5_BROKER_UTC_OFFSET_MAX_SECONDS:
+            raise ValueError(
+                "MT5_BROKER_UTC_OFFSET_MIN_SECONDS debe ser menor que "
+                "MT5_BROKER_UTC_OFFSET_MAX_SECONDS"
+            )
+        if self.MT5_BROKER_UTC_OFFSET_SECONDS is not None and not (
+            self.MT5_BROKER_UTC_OFFSET_MIN_SECONDS
+            <= self.MT5_BROKER_UTC_OFFSET_SECONDS
+            <= self.MT5_BROKER_UTC_OFFSET_MAX_SECONDS
+        ):
+            raise ValueError(
+                "MT5_BROKER_UTC_OFFSET_SECONDS debe estar entre "
+                "MT5_BROKER_UTC_OFFSET_MIN_SECONDS y MT5_BROKER_UTC_OFFSET_MAX_SECONDS"
             )
         return self
 
