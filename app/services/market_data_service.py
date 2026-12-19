@@ -87,7 +87,7 @@ class MarketDataService:
                 f"No se pudo calibrar el desfase horario del broker: sin tick disponible "
                 f"para {broker_symbol}"
             )
-        self._broker_clock.observe_tick(raw_time)
+        self._broker_clock.observe_tick(raw_time, symbol=broker_symbol)
 
     def _to_utc_series(self, raw_epoch: pd.Series) -> pd.Series:
         """Vectorized app/services/broker_time.py conversion for a column of
@@ -213,7 +213,7 @@ class MarketDataService:
         if raw_time is None:
             tick_time = None
         elif self._normalize_broker_time:
-            self._broker_clock.observe_tick(raw_time)
+            self._broker_clock.observe_tick(raw_time, symbol=broker_symbol)
             tick_time = self._broker_clock.to_utc(raw_time)
         else:
             tick_time = datetime.fromtimestamp(raw_time, tz=UTC)

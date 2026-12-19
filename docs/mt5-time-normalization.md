@@ -71,6 +71,95 @@ propaga a varias decisiones, no solo a la hora mostrada en las notificaciones:
 - El backtester (`backtesting/backtesting.py`): no se modifica su
   comportamiento (ver sección 4).
 
+## 1.bis Incidente de seguimiento: offset "decayendo" en Contabo (2026-12-19)
+
+### Evidencia observada
+
+Observación de 24h en el VPS tras el despliegue de la sección 1: MT5 y el
+worker permanecieron activos, el watchdog registró 1440 comprobaciones sin
+anomalías (`NRestarts=0`), nunca se vio `BrokerClockError` en los logs — pero
+el offset calibrado, que había arrancado correctamente en +7200s, fue
+bajando exactamente 900s cada 15 minutos: 6300, 5400, 4500, 3600, 2700,
+1800, 900, 0, -900 y valores inferiores, coincidiendo con un período de
+mercado Forex cerrado (fin de semana/festivo).
+
+### Causa raíz
+
+`BrokerClock.observe_tick` (sección 2 original) solo comprobaba que el
+`raw_delta = raw_tick_epoch - now` resultante cayera dentro del rango de
+offsets UTC plausibles (`MT5_BROKER_UTC_OFFSET_MIN/MAX_SECONDS`). Eso basta
+para rechazar una muestra *obviamente* vieja (días de diferencia), pero no
+para distinguir un tick **recién** llegado de uno **congelado**: con el
+mercado cerrado, `symbol_info_tick` sigue devolviendo el mismo último tick
+en cada llamada, mientras el reloj del proceso (NTP, correcto) sigue
+avanzando. Cada vez que `needs_recalibration()` disparaba una nueva medición
+(cada `MT5_TIME_OFFSET_RECALIBRATE_SECONDS`, 900s por defecto), ese mismo
+tick congelado producía un `raw_delta` 900s menor que la vez anterior —
+y, como seguía siendo "plausible" (dentro del rango UTC real), se aceptaba
+como si el offset realmente hubiera cambiado. La proximidad al rango
+plausible nunca fue, por sí sola, prueba de que la muestra fuera reciente —
+exactamente la advertencia del requisito 1 de esta tarea.
+
+### Corrección
+
+`observe_tick` ahora exige, antes de cualquier otra comprobación, que el
+`raw_tick_epoch` recibido haya **avanzado** respecto al último tick
+plausible visto *para ese mismo símbolo* (estrictamente mayor). Una muestra
+que no avanzó se trata como "tick obsoleto": se ignora en silencio y se
+conserva la calibración vigente sin tocarla (ni su offset ni su
+`measured_at`), en vez de remedirla. El rastreo es por símbolo (no global)
+porque una sola instancia de `BrokerClock` se reutiliza entre todos los
+pares de `MarketDataService` (ticks, M15 y H1), y sus ticks no llegan en
+orden cronológico entre sí — comparar el raw de un símbolo contra el de
+otro produciría falsos positivos de "congelado" con el mercado abierto.
+
+`observe_tick(raw_tick_epoch, *, symbol: str = "")` gana así un parámetro
+`symbol` (ambos puntos de invocación en `MarketDataService` —
+`_ensure_time_calibrated` y `get_symbol_snapshot` — lo pasan como
+`broker_symbol`); el valor por defecto `""` mantiene compatible cualquier
+uso existente de un solo símbolo.
+
+### Observabilidad añadida
+
+- `broker_time | offset del servidor MT5 calibrado en ...` (ya existía):
+  cubre tanto la calibración inicial como una recalibración legítima
+  (cambio real de offset, p. ej. DST) — en ambos casos el offset
+  efectivamente cambió.
+- `broker_time | tick obsoleto para <symbol> (no avanzo ...); se conserva la
+  calibracion vigente en ...` (nuevo): se emite una sola vez por símbolo al
+  entrar en estado "congelado" (no en cada llamada repetida mientras dure el
+  cierre de mercado, para no inundar el log) y se vuelve a habilitar en
+  cuanto ese símbolo recibe un tick que sí avanza.
+- `broker_time | recalibracion rechazada para <symbol>: ...` (nuevo,
+  `logger.warning`): se emite justo antes de lanzar `BrokerClockError` por
+  desfase entre el offset configurado y el medido en vivo — visible aunque
+  el llamador no registre el texto de la excepción.
+
+### Qué NO cambia con este seguimiento
+
+- El rango de plausibilidad (`MT5_BROKER_UTC_OFFSET_MIN/MAX_SECONDS`), la
+  tolerancia contra un offset configurado y el redondeo al cuarto de hora
+  siguen exactamente igual — la corrección añade una comprobación *antes*
+  de esas, no las reemplaza.
+- `backtesting/backtesting.py` sigue sin normalizar (`normalize_broker_time
+  =False`), sin cambios (ver sección 3).
+- Ninguna migración, estrategia, indicador, scoring, regla de riesgo,
+  Telegram/outbox ni infraestructura de Contabo se tocó.
+
+### Pruebas de regresión (`test/test_broker_time.py`)
+
+- Reproduce la secuencia exacta observada (96 pasos de 15 min con el mismo
+  tick congelado) y confirma que el offset ya no decae.
+- Fin de semana completo congelado seguido de una reapertura con un tick
+  fresco que refleja un cambio real de DST: confirma que la congelación no
+  bloquea una recalibración legítima posterior.
+- Dos símbolos compartiendo un mismo `BrokerClock`, uno congelado y otro con
+  ticks frescos normales: confirma que el congelado no corrompe ni bloquea
+  al otro.
+- Un tick corrupto/futuro que sí avanza pero cae fuera del rango plausible:
+  sigue descartándose igual que antes (sin relación con el bug de
+  congelación).
+
 ## 2. Diseño de la corrección
 
 `app/services/broker_time.py` (`BrokerClock`) es el único punto del proyecto
@@ -240,3 +329,12 @@ los logs y ninguna señal nueva se genera):
   como parte de esta entrega).
 - La limitación de backtesting (sección 3) sigue abierta como trabajo futuro
   si se decide corregir retroactivamente el histórico.
+- **Arranque en frío con mercado ya cerrado y sin `MT5_BROKER_UTC_OFFSET_
+  SECONDS` configurado** (ver sección 1.bis): el primer tick que el proceso
+  ve nunca tiene un "anterior" con el que compararse, así que, si ese primer
+  tick ya está congelado pero cae dentro del rango plausible, igual
+  bootstrapea la calibración a partir de él (comportamiento documentado
+  desde la sección 2, sin cambios). Para ese escenario (reinicio del worker
+  con el mercado cerrado) sigue recomendándose fijar
+  `MT5_BROKER_UTC_OFFSET_SECONDS` explícitamente en vez de depender de la
+  autodetección.
