@@ -160,6 +160,172 @@ uso existente de un solo símbolo.
   sigue descartándose igual que antes (sin relación con el bug de
   congelación).
 
+## 1.ter Auditoría complementaria (PR #10, 2026-12-19): efecto sobre setups pendientes
+
+Petición: con evidencia de log del viernes 2026-12-18 (8963 "Vela M15 ya
+analizada", 258 "Tendencia H1 no confirmada", 6 "setup pendiente de
+confirmación" en EURUSD/GBPUSD/USDJPY/USDCHF, cero señales BUY/SELL nuevas,
+1 notificación STOP_LOSS virtual), determinar si el defecto de BrokerClock
+(secciones 1/1.bis) pudo afectar la confirmación/expiración/evaluación
+temporal de esos setups. Auditoría puramente de código — sin acceso al log
+ni a la base de datos reales del VPS (fuera de alcance de esta tarea
+conectarse a Contabo); las conclusiones marcadas "no confirmable" requieren
+que alguien con acceso al VPS corra las consultas de solo lectura que se
+proponen al final.
+
+### Hallazgo 1 — "Vela M15 ya analizada" (8963) y "Tendencia H1 no confirmada"
+(258): no atribuibles al defecto
+
+- El guard de "ya analizada" (`app/services/signal_service.py:70-73`) compara
+  el `time` de la última vela M15 **cerrada** contra el de la última vela que
+  ese proceso ya evaluó para ese par; con `SCAN_INTERVAL_SECONDS=60` y una
+  vela M15 nueva cada 900s, ~14 de cada 15 ciclos caen aquí **en operación
+  completamente normal**, sin relación con ningún bug. Para 7 pares en 24h
+  eso da un orden de magnitud de miles de eventos — 8963 es consistente con
+  tráfico normal, no con una anomalía.
+- `determine_higher_timeframe_trend` (`app/services/strategy_service.py:31-42`)
+  decide únicamente a partir de valores (EMA 50/200, ADX, close) — nunca lee
+  `bar_time`. El offset del broker no puede, por construcción, cambiar
+  cuántas veces esa función devuelve `TrendDirection.NONE`.
+
+### Hallazgo 2 — Cero señales BUY/SELL: explicación suficiente sin invocar el bug
+
+`SESSION_START`/`SESSION_END` están en 06:00–18:00 UTC
+(`app/core/config.py:87-88`); toda vela con `bar_time` desde las 18:00 UTC
+del viernes en adelante se descarta en `_session_open`
+(`app/services/strategy_service.py:110-116`, "Fuera de la sesión Forex
+configurada") **independientemente de si el offset del broker estaba bien
+calibrado o no**. Si la ventana de observación del viernes incluye horas
+después de las 18:00 UTC, la ausencia de señales nuevas en esas horas no
+requiere ningún defecto para explicarse.
+
+### Hallazgo 3 — Setups pendientes sin confirmar ni expirar: mecanismo
+verificado por código, **consistente** con el defecto de la sección 1.bis
+
+`_active_setup` (`app/services/strategy_service.py:56-64`) calcula:
+
+```python
+elapsed = int((bar_time - setup.detected_bar_time).total_seconds() // (15 * 60))
+if elapsed > setup.expires_after_bars:   # SETUP_EXPIRATION_BARS = 4 (≈60 min)
+    self.setups.mark(setup, SetupStatus.EXPIRED)
+    return None
+return setup if bar_time > setup.detected_bar_time else None
+```
+
+Tanto `bar_time` (la vela M15 actual) como `setup.detected_bar_time`
+(persistido al crear el setup, columna `detected_bar_time_utc`) vienen de
+`MarketDataService.get_closed_bars`, es decir, ya pasaron por
+`BrokerClock.to_utc`. Si el offset usado para etiquetar `bar_time` decae
+entre el momento en que el setup se creó y el momento en que se reevalúa
+(el bug de la sección 1.bis, antes de este PR), pueden darse dos efectos
+simultáneos, ambos hacia el mismo resultado observado:
+
+1. `elapsed` puede quedar negativo o estancado en vez de crecer con el
+   tiempo real transcurrido → nunca supera `SETUP_EXPIRATION_BARS` →
+   `mark(..., EXPIRED)` nunca se ejecuta.
+2. `bar_time > setup.detected_bar_time` puede volverse falso → el setup deja
+   de ser "visto" por `_active_setup` (se trata como si no hubiera ninguno
+   activo), pero la fila original en `pending_setups` **sigue en estado
+   `PENDING`** porque nada la marcó `EXPIRED` ni `CONSUMED`.
+
+El resultado neto es exactamente el síntoma reportado: filas `PENDING` que
+no confirman (porque el código ya no las ve como el setup activo) ni
+expiran (porque el conteo de barras nunca avanza lo suficiente) — un
+estancamiento, no necesariamente señales perdidas. Es una generalización,
+de más largo plazo, del "Riesgo transitorio conocido" ya documentado en la
+sección 5 (pensado ahí para el momento puntual de un despliegue, no para una
+congelación de varias horas).
+
+**Importante — esto es plausible, no confirmado**: no se tiene acceso al
+log real del viernes ni a la tabla `pending_setups` de Contabo, así que no
+puede verificarse si esos 4 pares realmente tenían setups "viejos" (horas,
+no minutos) sin resolver, o si simplemente se crearon cerca del cierre del
+viernes y estaban dentro de su primera hora de vida (comportamiento
+normal). La columna `detected_at_utc` (reloj del proceso, `datetime.now(UTC)`
+— `app/services/strategy_service.py:68` — nunca pasa por BrokerClock) es la
+referencia fiable para esa comprobación aunque el offset del broker hubiera
+decaído.
+
+### Hallazgo 4 — Rechazos por sesión/rollover basados en `bar_time`: mismo
+mecanismo que el Hallazgo 3
+
+`_session_open` también recibe `bar_time` ya normalizado. Bajo el mismo
+defecto de la sección 1.bis, una vela genuinamente dentro de la sesión
+(06:00–18:00 UTC) pudo etiquetarse, por un offset decayendo, fuera de esa
+ventana (u ocupando la ventana de rollover 21:55–22:15 UTC) y generar un
+HOLD "Fuera de la sesión..." indebido. No hay evidencia en la lista de
+eventos reportada (no se mencionó un conteo de ese motivo específico) que
+permita confirmar ni descartar esto — se señala como mecanismo posible, no
+como hallazgo verificado.
+
+### Hallazgo 5 — La notificación STOP_LOSS virtual: defecto NUEVO y
+DISTINTO detectado en `get_historical_bars`, no cubierto por la sección 1.bis
+
+`SignalTrackerService._evaluate_active`
+(`app/services/signal_tracker_service.py:137-144`) obtiene las velas para
+decidir si el SL/TP se tocó llamando a
+`self.market.get_historical_bars(symbol, timeframe, start, now, now=now)`,
+con `start`/`now` en UTC verdadero (reloj del proceso).
+`MarketDataService.get_historical_bars`
+(`app/services/market_data_service.py:176-181`) pasa esos mismos `start`/
+`end` **sin ajustar** a `self.mt5.copy_rates_range(...)`.
+
+El problema: `copy_rates_range` filtra sus resultados comparando contra el
+mismo campo `time` crudo de cada vela — es decir, en la hora del **servidor
+del broker**, no en UTC verdadero (la premisa entera de la sección 1). Para
+que la ventana consultada corresponda de verdad a `[start, now]` en UTC,
+habría que pedirle a MT5 `[start + offset, now + offset]` (el inverso exacto
+de `BrokerClock.to_utc`), tal como sí se hace al **convertir las velas que
+MT5 devuelve** (`_to_utc_series`, línea 97) pero **no** al **construir la
+consulta** que se le envía. Con un offset de 7200s, esto desplazaría la
+ventana realmente consultada ~2h hacia el pasado respecto a la intención del
+llamador.
+
+Esto es independiente del bug de ticks congelados (secciones 1/1.bis): ya
+existía en el primer commit de Fase 8 (`e4f1c80`) y sigue presente después
+de la corrección de esta sesión (`0eaf200`), porque ninguno de los dos
+cambios tocó la construcción de la consulta en `get_historical_bars` — solo
+la conversión de lo que MT5 devuelve. Afecta únicamente a
+`SignalTrackerService` (la única llamada en producción con
+`normalize_broker_time=True`; el backtester usa `normalize_broker_time=
+False` a propósito, sección 3, y `get_closed_bars`/`copy_rates_from_pos` no
+toma argumentos de fecha, así que la generación de señales M15/H1 no se ve
+afectada).
+
+**No hay ninguna prueba en `test/test_market_data_service.py` que ejercite
+`get_historical_bars` con `normalize_broker_time=True`** (las únicas
+pruebas de esa función usan `LEGACY = {"normalize_broker_time": False}`),
+así que este comportamiento nunca estuvo cubierto por la suite — tampoco
+puede confirmarse de forma 100% independiente sin una conexión real a MT5
+(fuera de alcance de esta auditoría). Es consistente con que la única
+notificación STOP_LOSS virtual del viernes se haya evaluado contra una
+ventana de velas corrida respecto a la intención real, pero **no hay
+evidencia en los datos aportados (precio de activación, SL/TP, vela de
+cierre) que permita confirmar si el resultado concreto habría sido
+distinto** con la ventana correcta.
+
+**Esto no se corrigió en este PR**: es un hallazgo nuevo, fuera del alcance
+pedido originalmente (que hablaba de los campos `time` de ticks/velas, no de
+los argumentos de una consulta por rango), y una corrección de
+`get_historical_bars` toca el único punto que evalúa resultados de señales
+ya activas — se documenta para decisión explícita antes de tocarlo.
+
+### Consultas de solo lectura recomendadas en el VPS (no ejecutadas aquí)
+
+```sql
+-- Antigüedad real (reloj de proceso, no afectado por el offset) de los
+-- setups PENDING vistos el viernes:
+SELECT symbol, direction, detected_at_utc, detected_bar_time_utc,
+       status, expires_after_bars
+FROM pending_setups
+WHERE status = 'PENDING' AND symbol IN ('EURUSD','GBPUSD','USDJPY','USDCHF');
+```
+
+```
+grep "broker_time | tick obsoleto\|broker_time | offset del servidor" \
+  trading-bot.log   # confirma si hubo congelación de ticks el viernes
+```
+
 ## 2. Diseño de la corrección
 
 `app/services/broker_time.py` (`BrokerClock`) es el único punto del proyecto
