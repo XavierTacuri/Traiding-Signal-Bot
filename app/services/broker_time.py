@@ -33,6 +33,21 @@ para calibrar), pero igual se contrasta contra cada medicion en vivo
 disponible: si difieren mas alla de la tolerancia configurada, se trata como
 un desfase desconocido (ver ``BrokerClockError``) en vez de confiar
 ciegamente en un valor que pudo quedar desactualizado tras un cambio de DST.
+
+Incidente de seguimiento (produccion, Contabo, 2026-12): con el mercado
+cerrado (fin de semana), MT5 sigue devolviendo el ULTIMO tick conocido
+(congelado) en cada llamada. Ese tick congelado, comparado contra un reloj
+de proceso que sigue avanzando, produce un ``raw_delta`` que se reduce en
+~900s cada vez que ``needs_recalibration()`` dispara una nueva medicion —
+y, como ese delta seguia cayendo dentro del rango de offsets plausibles,
+``observe_tick`` lo aceptaba como si el offset realmente hubiera cambiado:
+7200, 6300, 5400, ... hasta offsets negativos, sin que ``BrokerClockError``
+se disparara nunca. La proximidad al rango plausible NO prueba que la
+muestra sea reciente. La correccion exige que un tick, para poder
+(re)calibrar, haya avanzado respecto al ultimo tick valido visto para ese
+mismo simbolo (``raw_tick_epoch`` estrictamente mayor); una muestra que no
+avanzo se trata como "congelada" y se conserva la calibracion vigente sin
+tocarla, en vez de remedirla.
 """
 
 from __future__ import annotations
@@ -88,6 +103,12 @@ class BrokerClock:
         self._calibration: _Calibration | None = (
             _Calibration(configured, clock()) if configured is not None else None
         )
+        # Ultimo raw epoch *plausible* visto por simbolo (no por llamada): una
+        # instancia de BrokerClock es compartida por varios simbolos dentro de
+        # un mismo MarketDataService, y sus ticks no avanzan en el mismo orden
+        # entre si — por eso el rastro de frescura es por simbolo, nunca global.
+        self._last_plausible_raw: dict[str, float] = {}
+        self._frozen_logged: set[str] = set()
 
     @property
     def is_calibrated(self) -> bool:
@@ -109,15 +130,47 @@ class BrokerClock:
         age = (self._clock() - self._calibration.measured_at).total_seconds()
         return age >= self.config.MT5_TIME_OFFSET_RECALIBRATE_SECONDS
 
-    def observe_tick(self, raw_tick_epoch: float) -> None:
+    def observe_tick(self, raw_tick_epoch: float, *, symbol: str = "") -> None:
         """Alimenta un tick en vivo para (re)calibrar o verificar el offset.
 
-        Una muestra implausible (fuera del rango de offsets UTC reales, p.ej.
-        una cotizacion congelada de fin de semana) se ignora en silencio y se
-        conserva la calibracion previa: no es una señal de que el offset haya
-        cambiado, es evidencia de que esta muestra no sirve para medirlo.
+        ``symbol`` identifica de que instrumento viene el tick: un mismo
+        ``BrokerClock`` se reutiliza para todos los pares de
+        ``MarketDataService``, y sus ticks no llegan en orden cronologico
+        entre si (uno puede cotizar cada segundo y otro cada varios), asi que
+        la frescura se evalua por simbolo, nunca comparando el raw de un
+        simbolo contra el de otro.
+
+        Primero se descarta una muestra que no avanzo (``raw_tick_epoch`` no
+        es estrictamente mayor que la ultima muestra plausible vista para
+        este simbolo): un tick congelado — mercado cerrado — se sigue
+        reportando igual en cada llamada mientras el reloj del proceso sigue
+        avanzando, y usar solo la plausibilidad del offset resultante para
+        decidir si remedir (el bug observado en produccion: el offset
+        "medido" a partir de un tick congelado se reduce ~900s en cada
+        recalibracion periodica porque nada distinguia esa muestra de una
+        fresca). Esa muestra se ignora en silencio y se conserva la
+        calibracion vigente.
+
+        Una muestra que si avanzo pero cae fuera del rango de offsets UTC
+        reales (``MT5_BROKER_UTC_OFFSET_MIN/MAX_SECONDS``) tambien se ignora
+        sin tratarla como el nuevo offset — eso cubre un timestamp corrupto o
+        del futuro.
         """
         now = self._clock()
+        previous_raw = self._last_plausible_raw.get(symbol)
+        if previous_raw is not None and raw_tick_epoch <= previous_raw:
+            # Llegar aqui exige una muestra plausible previa para este simbolo
+            # (unica forma de poblar _last_plausible_raw), lo que a su vez ya
+            # garantiza una calibracion vigente: nunca es None en este punto.
+            assert self._calibration is not None
+            if symbol not in self._frozen_logged:
+                logger.info(
+                    "broker_time | tick obsoleto para %s (no avanzo desde la ultima muestra "
+                    "valida); se conserva la calibracion vigente en %ds",
+                    symbol or "<default>", self._calibration.offset_seconds,
+                )
+                self._frozen_logged.add(symbol)
+            return
         raw_delta = raw_tick_epoch - now.timestamp()
         min_s = self.config.MT5_BROKER_UTC_OFFSET_MIN_SECONDS
         max_s = self.config.MT5_BROKER_UTC_OFFSET_MAX_SECONDS
@@ -128,11 +181,22 @@ class BrokerClock:
                     "del broker, y MT5_BROKER_UTC_OFFSET_SECONDS no esta configurado"
                 )
             return
+        # La muestra avanzo y su offset aparente es plausible: a partir de
+        # aqui se confia en ella como referencia de frescura futura, se haya
+        # terminado usando para recalibrar o no (ver el rechazo por tolerancia
+        # mas abajo).
+        self._last_plausible_raw[symbol] = raw_tick_epoch
+        self._frozen_logged.discard(symbol)
         measured = _round_to_bucket(raw_delta)
         configured = self.config.MT5_BROKER_UTC_OFFSET_SECONDS
         if configured is not None:
             tolerance = self.config.MT5_BROKER_UTC_OFFSET_TOLERANCE_SECONDS
             if abs(measured - configured) > tolerance:
+                logger.warning(
+                    "broker_time | recalibracion rechazada para %s: medicion en vivo (%ds) "
+                    "difiere del configurado MT5_BROKER_UTC_OFFSET_SECONDS=%ds en mas de %ds",
+                    symbol or "<default>", measured, configured, tolerance,
+                )
                 raise BrokerClockError(
                     f"El desfase medido en vivo ({measured}s) difiere del configurado "
                     f"MT5_BROKER_UTC_OFFSET_SECONDS={configured}s en mas de {tolerance}s; "
