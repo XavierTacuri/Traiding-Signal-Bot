@@ -48,6 +48,21 @@ muestra sea reciente. La correccion exige que un tick, para poder
 mismo simbolo (``raw_tick_epoch`` estrictamente mayor); una muestra que no
 avanzo se trata como "congelada" y se conserva la calibracion vigente sin
 tocarla, en vez de remedirla.
+
+Auditoria de seguimiento (produccion, Contabo, 2026-12): con el mercado
+abierto, los siete pares recibiendo ticks frescos y la calibracion estable
+en 7200s (confirmado por una auditoria independiente de MT5), el log seguia
+mostrando "tick obsoleto para EURUSD" varias veces al dia. No era un
+simbolo congelado: eran dos llamadas a ``symbol_info_tick`` para el mismo
+simbolo (una desde ``MarketDataService._ensure_time_calibrated``, otra
+desde ``get_symbol_snapshot``) a milisegundos de distancia dentro de la
+misma evaluacion, muy por debajo del segundo de resolucion del campo
+``time`` de MT5 — la segunda llegaba con el mismo entero que la primera y
+``observe_tick`` la clasificaba (correctamente) como "no avanzo", pero con
+el mismo mensaje que usaria un simbolo realmente congelado. Ver
+``_SAME_CYCLE_GRACE_SECONDS``: una muestra que no avanzo pero llega dentro
+de esa ventana desde la ultima calibracion exitosa se registra en DEBUG en
+vez de INFO, sin tocar la calibracion ni el resto de la logica.
 """
 
 from __future__ import annotations
@@ -62,6 +77,12 @@ if TYPE_CHECKING:
     from app.core.config import Settings
 
 _BUCKET_SECONDS = 900  # 15 minutos: granularidad minima de cualquier offset UTC real
+
+# Ventana para distinguir "dos llamadas a symbol_info_tick del mismo ciclo"
+# de "simbolo genuinamente congelado" (ver docstring del modulo, auditoria
+# Contabo 2026-12): una muestra que no avanzo pero llega dentro de este
+# margen desde la ultima calibracion exitosa se registra en DEBUG, no INFO.
+_SAME_CYCLE_GRACE_SECONDS = 2.0
 
 
 class BrokerClockError(RuntimeError):
@@ -163,6 +184,20 @@ class BrokerClock:
             # (unica forma de poblar _last_plausible_raw), lo que a su vez ya
             # garantiza una calibracion vigente: nunca es None en este punto.
             assert self._calibration is not None
+            since_calibration = (now - self._calibration.measured_at).total_seconds()
+            if since_calibration <= _SAME_CYCLE_GRACE_SECONDS:
+                # Llego pegada a la ultima calibracion exitosa: muy probable
+                # que sea la segunda de dos llamadas a symbol_info_tick dentro
+                # de la misma evaluacion (ver _SAME_CYCLE_GRACE_SECONDS), no un
+                # simbolo congelado. No se marca _frozen_logged: si de verdad
+                # deja de avanzar, la proxima muestra (ya fuera de esta
+                # ventana) se registra con el aviso normal mas abajo.
+                logger.debug(
+                    "broker_time | tick repetido para %s dentro del mismo ciclo "
+                    "(%.3fs desde la ultima calibracion); se ignora sin marcarlo como congelado",
+                    symbol or "<default>", since_calibration,
+                )
+                return
             if symbol not in self._frozen_logged:
                 logger.info(
                     "broker_time | tick obsoleto para %s (no avanzo desde la ultima muestra "
