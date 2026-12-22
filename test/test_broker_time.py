@@ -301,6 +301,61 @@ def test_two_symbols_sharing_one_clock_are_judged_independently():
         assert clock.offset_seconds == 7200
 
 
+# --- Regresion: auditoria PR #10 (falsa alarma "tick obsoleto para EURUSD"
+# con el mercado abierto) ---
+#
+# Evidencia real: con los siete pares recibiendo ticks frescos y el offset
+# estable en 7200s, el log seguia mostrando "tick obsoleto para EURUSD"
+# periodicamente. Causa: MarketDataService._ensure_time_calibrated y
+# get_symbol_snapshot llaman cada uno a symbol_info_tick para el mismo
+# simbolo con milisegundos de diferencia dentro de la misma evaluacion — por
+# debajo del segundo de resolucion del campo ``time`` de MT5 — asi que la
+# segunda llamada recibe el mismo entero que la primera, que observe_tick ya
+# habia aceptado para recalibrar. Antes de esta correccion eso se registraba
+# en INFO con el mismo mensaje que un simbolo genuinamente congelado.
+
+
+def test_a_repeat_tick_milliseconds_after_a_fresh_calibration_logs_at_debug_not_info(caplog):
+    """Dos llamadas a observe_tick a milisegundos de distancia (la segunda
+    con el MISMO raw que la primera acaba de aceptar) no deben registrarse
+    como "tick obsoleto" en INFO: es el patron de doble-llamada dentro del
+    mismo ciclo descrito arriba, no un simbolo congelado."""
+    now = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    moment = {"value": now}
+    clock = BrokerClock(config(), clock=lambda: moment["value"])
+    fresh_raw = (now + timedelta(hours=2)).timestamp()
+    clock.observe_tick(fresh_raw, symbol="EURUSD")
+    assert clock.offset_seconds == 7200
+
+    moment["value"] = now + timedelta(milliseconds=150)  # misma evaluacion, milisegundos despues
+    with caplog.at_level("DEBUG", logger="forex_signal_bot"):
+        clock.observe_tick(fresh_raw, symbol="EURUSD")  # mismo raw: symbol_info_tick no cambio aun
+    assert clock.offset_seconds == 7200
+    assert not any("tick obsoleto" in record.getMessage() for record in caplog.records)
+    assert any("tick repetido" in record.getMessage() and record.levelname == "DEBUG"
+               for record in caplog.records)
+
+
+def test_a_repeat_tick_well_after_calibration_still_logs_the_stale_warning(caplog):
+    """Fuera de la ventana de gracia (p. ej. un minuto despues, no
+    milisegundos), el mismo raw sin avanzar SI debe seguir registrandose
+    como "tick obsoleto": este es el caso de un simbolo genuinamente
+    congelado que la correccion de arriba no debe silenciar."""
+    now = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    moment = {"value": now}
+    clock = BrokerClock(config(), clock=lambda: moment["value"])
+    frozen_raw = (now + timedelta(hours=2)).timestamp()
+    clock.observe_tick(frozen_raw, symbol="EURUSD")
+    assert clock.offset_seconds == 7200
+
+    moment["value"] = now + timedelta(minutes=1)
+    with caplog.at_level("INFO", logger="forex_signal_bot"):
+        clock.observe_tick(frozen_raw, symbol="EURUSD")
+    assert clock.offset_seconds == 7200
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("tick obsoleto" in message for message in messages)
+
+
 def test_configured_offset_still_fails_safe_when_only_a_frozen_tick_is_available():
     """Sin tick fresco (congelado) y sin MT5_BROKER_UTC_OFFSET_SECONDS: debe
     seguir bloqueando de forma segura en vez de bootstrapear desde una
