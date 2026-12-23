@@ -9,6 +9,9 @@ CI if it is ever reintroduced, not to validate systemd itself.
 
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -17,6 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 DEPLOY_DIR = REPO_ROOT / "deploy" / "linux"
 TEMPLATE_PATH = DEPLOY_DIR / "trading-watchdog.service.template"
 TEMPLATE_TEXT = TEMPLATE_PATH.read_text(encoding="utf-8")
+BASH = shutil.which("bash")
 
 
 def test_template_file_exists():
@@ -76,3 +80,131 @@ def test_service_template_shares_the_same_env_file_placeholder_as_the_worker():
     worker_template = (DEPLOY_DIR / "trading-signal-bot-worker.service.template").read_text(encoding="utf-8")
     assert "EnvironmentFile=-__ENV_FILE__" in TEMPLATE_TEXT
     assert "EnvironmentFile=-__ENV_FILE__" in worker_template
+
+
+def test_service_template_guards_against_the_observed_worker_smoke_db_incident():
+    """The exact Contabo incident this audit's blocker list calls out:
+    some path silently resolving to a phase8-validation/smoke-test path.
+    ExecStartPre must refuse to start in that case, loudly. Checks all
+    four variables the watchdog unit actually sets/reads — the SQLite
+    isolation audit found that the original guard only checked
+    DATABASE_PATH, which the watchdog stopped using entirely once
+    WATCHDOG_HEARTBEAT_FILE/WATCHDOG_ALERTS_DATABASE_PATH/
+    WATCHDOG_DAILY_INCIDENTS_FILE took over — so the exact class of
+    incident this guard exists for could recur through any of those three
+    without ever being caught."""
+    exec_start_pre_lines = [
+        line for line in TEMPLATE_TEXT.splitlines() if line.startswith("ExecStartPre=")
+    ]
+    assert exec_start_pre_lines, "falta un ExecStartPre que valide las rutas"
+    guard_line = next((line for line in exec_start_pre_lines if "DATABASE_PATH" in line), None)
+    assert guard_line is not None
+    assert "phase8-validation" in guard_line
+    assert "worker_smoke" in guard_line
+    assert "exit 1" in guard_line
+    for variable in (
+        "DATABASE_PATH", "WATCHDOG_HEARTBEAT_FILE",
+        "WATCHDOG_ALERTS_DATABASE_PATH", "WATCHDOG_DAILY_INCIDENTS_FILE",
+    ):
+        assert variable in guard_line, f"el guard no cubre ${variable}"
+
+
+def _run_guard(env: dict[str, str]) -> subprocess.CompletedProcess:
+    guard_line = next(
+        line for line in TEMPLATE_TEXT.splitlines()
+        if line.startswith("ExecStartPre=") and "DATABASE_PATH" in line
+    )
+    script = guard_line.removeprefix("ExecStartPre=")
+    return subprocess.run(
+        [BASH, "-c", script], capture_output=True, text=True, timeout=10,
+        env={**os.environ, **env}, check=False,
+    )
+
+
+@pytest.mark.skipif(BASH is None, reason="bash no está disponible en PATH")
+def test_guard_passes_clean_when_all_four_paths_look_like_production():
+    result = _run_guard({
+        "DATABASE_PATH": "data/signals.db",
+        "WATCHDOG_HEARTBEAT_FILE": "ops_state/watchdog_heartbeat.json",
+        "WATCHDOG_ALERTS_DATABASE_PATH": "ops_state/watchdog_alerts.db",
+        "WATCHDOG_DAILY_INCIDENTS_FILE": "ops_state/watchdog_daily_incidents.json",
+    })
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.skipif(BASH is None, reason="bash no está disponible en PATH")
+@pytest.mark.parametrize("variable", [
+    "WATCHDOG_HEARTBEAT_FILE", "WATCHDOG_ALERTS_DATABASE_PATH", "WATCHDOG_DAILY_INCIDENTS_FILE",
+])
+def test_guard_catches_a_smoke_test_path_on_any_of_the_three_new_variables(variable: str):
+    """The regression this audit fixed: previously only DATABASE_PATH was
+    checked, so a smoke-test path on any of these three slipped through
+    silently."""
+    env = {
+        "DATABASE_PATH": "data/signals.db",
+        "WATCHDOG_HEARTBEAT_FILE": "ops_state/watchdog_heartbeat.json",
+        "WATCHDOG_ALERTS_DATABASE_PATH": "ops_state/watchdog_alerts.db",
+        "WATCHDOG_DAILY_INCIDENTS_FILE": "ops_state/watchdog_daily_incidents.json",
+    }
+    env[variable] = "phase8-validation/worker_smoke.json"
+    result = _run_guard(env)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "ERROR" in result.stdout + result.stderr
+
+
+REQUIREMENTS_WATCHDOG_PATH = DEPLOY_DIR / "requirements-watchdog.txt"
+
+
+def test_requirements_watchdog_file_exists_and_pins_every_line():
+    assert REQUIREMENTS_WATCHDOG_PATH.is_file()
+    lines = [
+        line.strip() for line in REQUIREMENTS_WATCHDOG_PATH.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert lines, "requirements-watchdog.txt no debe quedar vacío de paquetes"
+    for line in lines:
+        assert "==" in line, f"dependencia sin versión fijada: {line}"
+
+
+def _pinned_package_names(path: Path) -> set[str]:
+    """Only the actual '==' requirement lines — never the surrounding
+    prose, which legitimately names the excluded packages to explain why
+    they are excluded (a naive whole-file substring check would then
+    "find" them in its own comments)."""
+    names = set()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "==" not in line:
+            continue
+        name, _, _ = line.partition("==")
+        names.add(name.strip().lower())
+    return names
+
+
+@pytest.mark.parametrize("forbidden_package", ["metatrader5", "pandas", "numpy", "python-dateutil"])
+def test_requirements_watchdog_never_pulls_in_worker_only_heavy_deps(forbidden_package: str):
+    assert forbidden_package not in _pinned_package_names(REQUIREMENTS_WATCHDOG_PATH)
+
+
+def test_requirements_watchdog_matches_the_pinned_lock_file_versions():
+    """Never hand-pick different versions than the ones already verified
+    together in requeriments-lock.txt ('pip check sin conflictos') — this
+    file is a subset, not an independent resolution."""
+    lock_pins = {}
+    for line in (REPO_ROOT / "requeriments-lock.txt").read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "==" not in line:
+            continue
+        name, version = line.split("==", 1)
+        lock_pins[name.strip().lower()] = version.strip()
+
+    for line in REQUIREMENTS_WATCHDOG_PATH.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, version = line.split("==", 1)
+        name = name.strip().lower()
+        assert name in lock_pins, f"{name} no aparece en requeriments-lock.txt"
+        assert version.strip() == lock_pins[name], (
+            f"{name} fijado en {version.strip()} aqui pero {lock_pins[name]} en requeriments-lock.txt"
+        )

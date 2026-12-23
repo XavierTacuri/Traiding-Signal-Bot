@@ -282,6 +282,27 @@ Wine, así que esta plantilla deja de usarlo por completo.
 
 ### Instalación (manual, no automatizada por esta fase)
 
+Primero, el virtualenv Linux nativo que usará `__VENV_PYTHON_LINUX_PATH__`
+— **distinto** del venv Windows que usa `__VENV_PYTHON_WINDOWS_PATH__` bajo
+Wine para el worker. Usa `deploy/linux/requirements-watchdog.txt` (cierre
+del bloqueador #1 de la auditoría de PR #12), **nunca**
+`requeriments.txt`/`requeriments-lock.txt` del worker: esos arrancan con
+`MetaTrader5`, que no publica wheels para Linux, y harían fallar la
+instalación en el primer paquete.
+
+```bash
+python3 -m venv /opt/trading-signal-bot/.venv-linux
+/opt/trading-signal-bot/.venv-linux/bin/pip install --no-cache-dir \
+  -r /opt/trading-signal-bot/deploy/linux/requirements-watchdog.txt
+# Debe completarse sin intentar instalar metatrader5/numpy/pandas —
+# si aparecen en la salida de pip, se está usando el archivo equivocado.
+/opt/trading-signal-bot/.venv-linux/bin/python -c "import app.monitoring.watchdog" \
+  # (ejecutado con WorkingDirectory=/opt/trading-signal-bot) debe
+  # importar sin errores y sin tocar MetaTrader5/pandas/numpy.
+```
+
+Luego la unidad:
+
 ```bash
 sed \
   -e 's#__REPO_ROOT__#/opt/trading-signal-bot#g' \
@@ -291,6 +312,10 @@ sed \
   deploy/linux/trading-watchdog.service.template \
   | sudo tee /etc/systemd/system/trading-watchdog.service
 
+# Validar la sintaxis de la unidad ANTES de habilitarla (requiere systemd
+# real; no ejecutable desde un checkout sin Linux):
+systemd-analyze verify /etc/systemd/system/trading-watchdog.service
+
 sudo systemctl daemon-reload
 # Verifique WATCHDOG_HEARTBEAT_FILE antes de arrancar (ver "Aislamiento
 # SQLite del watchdog" más abajo — DATABASE_PATH ya no es relevante aquí):
@@ -298,12 +323,6 @@ sudo systemctl show -p Environment,EnvironmentFiles trading-watchdog 2>/dev/null
 sudo systemctl enable trading-watchdog.service
 sudo systemctl start trading-watchdog.service
 ```
-
-`__VENV_PYTHON_LINUX_PATH__` requiere un virtualenv Linux nativo con las
-dependencias del proyecto (`pip install -r requirements.txt` o equivalente)
-— **distinto** del venv Windows que usa `__VENV_PYTHON_WINDOWS_PATH__` bajo
-Wine para el worker; `app.monitoring.watchdog` no necesita el paquete
-`MetaTrader5` (no lo importa), así que este venv puede ser más pequeño.
 
 ### Verificación tras instalar
 
