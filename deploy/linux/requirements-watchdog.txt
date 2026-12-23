@@ -1,0 +1,32 @@
+# Fase 8, cierre de bloqueador #1 del PR #12: dependencias del watchdog
+# Linux nativo (app.monitoring.watchdog), NUNCA del worker.
+#
+# app.monitoring.watchdog solo importa, transitivamente: app.core.config
+# (pydantic/pydantic-settings/python-dotenv/zoneinfo), app.core.logger
+# (stdlib), app.monitoring.alerts (stdlib sqlite3), app.monitoring.models
+# (stdlib), app.monitoring.telegram_alert_sender (httpx). Nunca MetaTrader5,
+# pandas ni numpy — ver su propio docstring y la auditoría de PR #12.
+#
+# Pines idénticos a requeriments-lock.txt (ya verificado allí: "pip check
+# sin conflictos"), restringidos al subconjunto que de verdad hace falta:
+# se excluyen metatrader5 (sin wheels Linux), numpy, pandas y
+# python-dateutil (dependencia de pandas, no de este subconjunto). No se
+# recalculan versiones a mano para evitar introducir una combinación nunca
+# probada junta.
+#
+# No editar a mano: regenerar re-derivando desde requeriments-lock.txt si
+# el árbol de dependencias de httpx/pydantic cambia.
+annotated-types==0.8.0
+anyio==4.16.0
+certifi==2026.10.23
+h11==0.16.0
+httpcore==1.0.9
+httpx==0.28.1
+idna==3.20
+pydantic==2.14.3
+pydantic-settings==2.16.3
+pydantic_core==2.50.4
+python-dotenv==1.2.4
+typing-inspection==0.4.5
+typing_extensions==4.16.0
+tzdata==2026.6

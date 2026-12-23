@@ -42,6 +42,13 @@ WorkingDirectory=__REPO_ROOT__
 # coincide con el de producción, no con una ruta de phase8-validation/.
 EnvironmentFile=-__ENV_FILE__
 
+# Guarda mecánica contra el incidente real observado en Contabo (auditoría
+# de PR #12): DATABASE_PATH apuntando, en el entorno vigente, a una ruta
+# de validación/smoke-test en vez de a la base de producción. No sustituye
+# la verificación manual de arriba — falla rápido y en voz alta en vez de
+# arrancar silenciosamente contra la base equivocada.
+ExecStartPre=/bin/sh -c 'case "$DATABASE_PATH" in *phase8-validation*|*worker_smoke*|*smoke_test*) echo "ERROR: DATABASE_PATH ($DATABASE_PATH) parece una ruta de validacion/smoke-test, no de produccion. Abortando arranque." >&2; exit 1;; esac'
+
 ExecStart=__VENV_PYTHON_LINUX_PATH__ -u -m app.monitoring.watchdog
 
 # Supervisión real de systemd (no solo "el proceso sigue vivo"): si el

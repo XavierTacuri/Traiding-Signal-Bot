@@ -76,3 +76,76 @@ def test_service_template_shares_the_same_env_file_placeholder_as_the_worker():
     worker_template = (DEPLOY_DIR / "trading-signal-bot-worker.service.template").read_text(encoding="utf-8")
     assert "EnvironmentFile=-__ENV_FILE__" in TEMPLATE_TEXT
     assert "EnvironmentFile=-__ENV_FILE__" in worker_template
+
+
+def test_service_template_guards_against_the_observed_worker_smoke_db_incident():
+    """The exact Contabo incident this audit's blocker list calls out:
+    DATABASE_PATH silently resolving to a phase8-validation/smoke-test
+    path. ExecStartPre must refuse to start in that case, loudly."""
+    exec_start_pre_lines = [
+        line for line in TEMPLATE_TEXT.splitlines() if line.startswith("ExecStartPre=")
+    ]
+    assert exec_start_pre_lines, "falta un ExecStartPre que valide DATABASE_PATH"
+    guard_line = next((line for line in exec_start_pre_lines if "DATABASE_PATH" in line), None)
+    assert guard_line is not None
+    assert "phase8-validation" in guard_line
+    assert "worker_smoke" in guard_line
+    assert "exit 1" in guard_line
+
+
+REQUIREMENTS_WATCHDOG_PATH = DEPLOY_DIR / "requirements-watchdog.txt"
+
+
+def test_requirements_watchdog_file_exists_and_pins_every_line():
+    assert REQUIREMENTS_WATCHDOG_PATH.is_file()
+    lines = [
+        line.strip() for line in REQUIREMENTS_WATCHDOG_PATH.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert lines, "requirements-watchdog.txt no debe quedar vacío de paquetes"
+    for line in lines:
+        assert "==" in line, f"dependencia sin versión fijada: {line}"
+
+
+def _pinned_package_names(path: Path) -> set[str]:
+    """Only the actual '==' requirement lines — never the surrounding
+    prose, which legitimately names the excluded packages to explain why
+    they are excluded (a naive whole-file substring check would then
+    "find" them in its own comments)."""
+    names = set()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "==" not in line:
+            continue
+        name, _, _ = line.partition("==")
+        names.add(name.strip().lower())
+    return names
+
+
+@pytest.mark.parametrize("forbidden_package", ["metatrader5", "pandas", "numpy", "python-dateutil"])
+def test_requirements_watchdog_never_pulls_in_worker_only_heavy_deps(forbidden_package: str):
+    assert forbidden_package not in _pinned_package_names(REQUIREMENTS_WATCHDOG_PATH)
+
+
+def test_requirements_watchdog_matches_the_pinned_lock_file_versions():
+    """Never hand-pick different versions than the ones already verified
+    together in requeriments-lock.txt ('pip check sin conflictos') — this
+    file is a subset, not an independent resolution."""
+    lock_pins = {}
+    for line in (REPO_ROOT / "requeriments-lock.txt").read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "==" not in line:
+            continue
+        name, version = line.split("==", 1)
+        lock_pins[name.strip().lower()] = version.strip()
+
+    for line in REQUIREMENTS_WATCHDOG_PATH.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, version = line.split("==", 1)
+        name = name.strip().lower()
+        assert name in lock_pins, f"{name} no aparece en requeriments-lock.txt"
+        assert version.strip() == lock_pins[name], (
+            f"{name} fijado en {version.strip()} aqui pero {lock_pins[name]} en requeriments-lock.txt"
+        )
