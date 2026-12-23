@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
+import socket
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -47,6 +49,32 @@ SQLITE_KEY = "sqlite"
 OUTBOX_KEY = "outbox"
 
 _OUTBOX_FAILED_ALERT_THRESHOLD = 3
+
+
+def _notify_systemd(message: str) -> None:
+    """Best-effort ``sd_notify`` ping over the ``NOTIFY_SOCKET`` systemd
+    hands the unit via the environment — no ``python-systemd``/``sdnotify``
+    dependency needed, it is a plain datagram over an abstract or filesystem
+    AF_UNIX socket. A no-op outside systemd (``NOTIFY_SOCKET`` unset, e.g.
+    every test and local run) and on any socket error: this side-channel
+    exists to let ``WatchdogSec=`` catch a genuinely frozen loop (see
+    deploy/linux/trading-watchdog.service.template) and must never itself
+    become a second way for the watchdog to fail or block.
+    """
+    address = os.environ.get("NOTIFY_SOCKET")
+    if not address:
+        return
+    if address.startswith("@"):  # Linux abstract-namespace socket
+        address = "\0" + address[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.sendto(message.encode(), address)
+    except (OSError, AttributeError):
+        # AttributeError: a platform/build with no socket.AF_UNIX at all
+        # (NOTIFY_SOCKET is only ever set by systemd on Linux in practice,
+        # but this function must still never be the thing that crashes the
+        # watchdog loop if that assumption is ever wrong).
+        pass
 
 
 @dataclass(slots=True)
@@ -248,14 +276,32 @@ def main(argv: list[str] | None = None) -> int:
     sender = lambda text: send_alert(settings.TELEGRAM_BOT_TOKEN, settings.TELEGRAM_CHAT_ID, text)
     alert_manager = AlertManager(repository, sender, settings)
     logger.info("watchdog | iniciado (verificando %s)", settings.DATABASE_PATH)
+    _notify_systemd("READY=1")
     try:
         while True:
-            judgments = run_check_cycle(settings.DATABASE_PATH, alert_manager, started_at, settings)
+            # Deliberately broad: this loop is the thing that is supposed to
+            # notice everything else failing, so one bad cycle (a transient
+            # SQLite error, a Telegram send that raised instead of just
+            # returning False, ...) must never take the watchdog process
+            # itself down — it would then need a second watchdog to notice.
+            try:
+                judgments = run_check_cycle(
+                    settings.DATABASE_PATH, alert_manager, started_at, settings,
+                )
+            except Exception:
+                logger.exception("watchdog | fallo inesperado en el ciclo de verificación")
+                judgments = {}
             problems = {key: verdict for key, verdict in judgments.items() if verdict is not None}
             if problems:
                 logger.warning("watchdog | condiciones activas: %s", ", ".join(problems))
             else:
                 logger.info("watchdog | sin anomalías")
+            # Pinged every iteration that actually completes — success or a
+            # handled failure above — never when the loop is genuinely stuck
+            # (no I/O here, so this cannot itself hang): that is exactly what
+            # lets systemd's WatchdogSec= tell "alive but frozen" apart from
+            # "alive and still making progress" without false positives.
+            _notify_systemd("WATCHDOG=1")
             if args.once:
                 return 0
             time.sleep(settings.WATCHDOG_CHECK_INTERVAL_SECONDS)

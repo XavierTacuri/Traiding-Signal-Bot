@@ -187,6 +187,164 @@ volver atrás. Si el `.env` real llegó a declarar `STOP_REQUEST_FILE`/
 `STOP_REQUEST_POLL_SECONDS` explícitamente, son ignoradas sin error por
 `extra="ignore"` en una versión de `main.py` anterior a esta fase.
 
+## Watchdog en Linux: plantilla separada, nunca bajo Wine (PR #12)
+
+`trading-watchdog.service.template` (nuevo en esta sub-fase) es una unidad
+systemd **independiente** de la del worker, para `app.monitoring.watchdog`.
+Ninguno de los dos archivos fue instalado, habilitado ni ejecutado contra
+un VPS real.
+
+### El incidente que motiva esta plantilla
+
+Auditoría de Contabo (2026-12-22, PID 10703): `trading-watchdog.service`
+permanecía `active (running)` pero llevaba más de 18 horas sin registrar
+ningún heartbeat/comprobación nueva desde `2026-12-22 06:09:25`.
+Evidencia observada en ese momento:
+
+- `WCHAN=pipe_read`, un único hilo, CPU sin avance apreciable.
+- `ExecStart=/usr/bin/wine .../python.exe -u -m app.monitoring.watchdog`
+  — el watchdog corría **bajo Wine**.
+- `Type=exec`, `Restart=on-failure`, `WatchdogUSec=0` (sin supervisión de
+  systemd más allá de "¿el proceso sigue vivo?").
+- `StandardInput=null`, `StandardOutput=journal`.
+- `DATABASE_PATH` apuntaba a `phase8-validation/worker_smoke.db` en la
+  configuración vigente en el momento de la auditoría, pero el proceso
+  conservaba descriptores abiertos hacia `signals.db` y su `-wal`/`-shm`
+  (`deleted`).
+- El worker principal y MT5 seguían operativos con normalidad.
+
+**Hechos confirmados por lectura de código** (no por acceso al VPS):
+
+1. Ni `app/monitoring/watchdog.py` ni ninguno de sus imports
+   (`alerts.py`, `telegram_alert_sender.py`, `models.py`,
+   `app/core/logger.py`) crean o leen de un pipe, socket, `subprocess` o
+   hilo/proceso adicional — no hay ningún `read()` de pipe en este código.
+   `evaluate()` es puro; `read_heartbeat()` abre y cierra una conexión
+   SQLite de solo lectura por ciclo con `timeout=5.0`; `AlertRepository`
+   usa `busy_timeout=5000`; `send_alert()` usa `httpx.post(timeout=10.0)`
+   con como máximo 2 intentos. Ninguna de estas rutas puede bloquearse de
+   forma indefinida por diseño.
+2. `main()` (antes de esta sub-fase) usaba `settings.DATABASE_PATH` de
+   forma consistente en el único lugar donde se abre la base — no hay una
+   ruta de código que mezcle dos rutas de base de datos distintas. La
+   discrepancia observada entre "descriptores abiertos hacia `signals.db`"
+   y "configuración vigente apuntando a `worker_smoke.db`" es, por tanto,
+   más compatible con una **deriva de configuración en el tiempo** (el
+   proceso 10703 llevaba horas corriendo; `EnvironmentFile=`/`Environment=`
+   solo se leen al arrancar la unidad, así que un cambio posterior en el
+   `.env` sin un `daemon-reload`+`restart` no afecta a un proceso ya en
+   marcha) que con un bug en el código — **no verificado contra el VPS**
+   (`cat /proc/10703/environ` lo confirmaría).
+3. No existía ningún mecanismo de `sd_notify`/`WatchdogSec=` en todo el
+   repositorio: systemd solo podía detectar que la unidad había
+   *terminado*, nunca que seguía viva pero sin avanzar — exactamente la
+   laguna que explica por qué permaneció "active (running)" más de 18h.
+
+**Hipótesis mejor respaldada, no confirmada sin acceso directo al VPS**:
+ejecutar un proceso que no necesita Windows/MT5 bajo Wine lo expone de
+todas formas a la capa de IPC wine↔wineserver del mismo `WINEPREFIX` que
+usa el worker; un bloqueo de lectura sobre ese canal (`WCHAN=pipe_read`)
+es consistente con la evidencia y con el hecho de que nada en el código
+Python propio del watchdog toca un pipe. `StandardInput=null` descarta que
+el bloqueo viniera de un pipeline de shell externo. Esta hipótesis se
+resuelve por diseño, no por depuración de Wine: el watchdog nunca necesitó
+Wine, así que esta plantilla deja de usarlo por completo.
+
+### Corrección mínima aplicada
+
+- **`ExecStart=` usa el Python nativo de Linux** (`__VENV_PYTHON_LINUX_PATH__`),
+  nunca `wine`/`python.exe`. Esto elimina de raíz la clase de bloqueo de
+  IPC wine↔wineserver, sin necesidad de depurar Wine mismo.
+- **`Type=notify` + `WatchdogSec=240`**: `app/monitoring/watchdog.py:main()`
+  ahora llama a `_notify_systemd("READY=1")` al iniciar y a
+  `_notify_systemd("WATCHDOG=1")` en cada vuelta del bucle que realmente
+  termina (éxito o fallo ya capturado) — nunca si el bucle se queda
+  realmente congelado, porque esa llamada no hace ninguna E/S propia. Si
+  systemd deja de recibir el ping durante `WatchdogSec`, reinicia la
+  unidad. El margen (4x `WATCHDOG_CHECK_INTERVAL_SECONDS`, 60s por
+  defecto) absorbe reintentos normales de Telegram/SQLite sin falsos
+  positivos — ver `_notify_systemd()` y el bloque `try/except` alrededor
+  de `run_check_cycle()` en `main()`.
+- **Un ciclo de verificación que falla ya no mata el proceso**: antes,
+  cualquier excepción no capturada dentro de `run_check_cycle()` se
+  propagaba fuera de `main()` sin ningún `except`, terminando el watchdog
+  — el propio componente que debía avisar de fallos. Ahora se registra con
+  `logger.exception` y el bucle continúa en la siguiente vuelta.
+- **`StandardOutput=append:.../logs/watchdog-stdout.log`** en vez de
+  `journal` (el valor por defecto de systemd): un archivo regular nunca
+  puede bloquear un `read()` de pipe, eliminando esa fuente de ambigüedad
+  para el futuro.
+- **No se cambió `DATABASE_PATH` ni ningún valor de `.env`**: esta
+  plantilla reutiliza el mismo `EnvironmentFile=` que el worker
+  (`__ENV_FILE__`) en vez de asumir o fijar una ruta — la discrepancia con
+  `phase8-validation/worker_smoke.db` observada en Contabo debe verificarse
+  y corregirse en el `.env`/unidad real del VPS, no en esta plantilla.
+
+### Instalación (manual, no automatizada por esta fase)
+
+```bash
+sed \
+  -e 's#__REPO_ROOT__#/opt/trading-signal-bot#g' \
+  -e 's#__SERVICE_USER__#tradingbot#g' \
+  -e 's#__ENV_FILE__#/opt/trading-signal-bot/.env#g' \
+  -e 's#__VENV_PYTHON_LINUX_PATH__#/opt/trading-signal-bot/.venv-linux/bin/python#g' \
+  deploy/linux/trading-watchdog.service.template \
+  | sudo tee /etc/systemd/system/trading-watchdog.service
+
+sudo systemctl daemon-reload
+# Verifique DATABASE_PATH antes de arrancar (ver nota arriba):
+sudo systemctl show -p Environment,EnvironmentFiles trading-watchdog 2>/dev/null || true
+sudo systemctl enable trading-watchdog.service
+sudo systemctl start trading-watchdog.service
+```
+
+`__VENV_PYTHON_LINUX_PATH__` requiere un virtualenv Linux nativo con las
+dependencias del proyecto (`pip install -r requirements.txt` o equivalente)
+— **distinto** del venv Windows que usa `__VENV_PYTHON_WINDOWS_PATH__` bajo
+Wine para el worker; `app.monitoring.watchdog` no necesita el paquete
+`MetaTrader5` (no lo importa), así que este venv puede ser más pequeño.
+
+### Verificación tras instalar
+
+```bash
+systemctl status trading-watchdog.service
+# Debe mostrar "active (running)" y, con el tiempo, el watchdog debe
+# seguir avanzando — confirme con journalctl o con el log de archivo:
+tail -n 20 /opt/trading-signal-bot/logs/watchdog-stdout.log
+# Cada línea "watchdog | sin anomalías" o "watchdog | condiciones activas: ..."
+# debe aparecer aproximadamente cada WATCHDOG_CHECK_INTERVAL_SECONDS (60s).
+
+systemctl show -p WatchdogUSec,WatchdogTimestamp trading-watchdog.service
+# WatchdogUSec debe ser 240000000 (240s), no 0.
+```
+
+### Rollback
+
+Esta corrección no cambia el esquema de base de datos, no modifica la
+estrategia ni ningún archivo protegido por `test/test_phase7_integrity.py`,
+no toca Telegram ni MT5 de producción, y no ejecuta operaciones Forex.
+Revertir:
+
+```bash
+sudo systemctl stop trading-watchdog.service
+sudo systemctl disable trading-watchdog.service
+sudo rm /etc/systemd/system/trading-watchdog.service
+sudo systemctl daemon-reload
+
+# Si la unidad previa que corría bajo Wine (ExecStart=/usr/bin/wine ...)
+# seguía definida con otro nombre de unidad, no se toca aquí — solo se
+# elimina la unidad nueva introducida por este PR. Para volver al commit
+# anterior si se desplegó desde Git:
+cd /opt/trading-signal-bot
+git fetch origin
+git checkout <commit-anterior-a-este-PR>
+```
+
+Dado que `app.monitoring.watchdog` nunca escribe en las tablas que usa el
+worker (solo lee `heartbeats` y escribe en `alert_incidents`, Fase 5, sin
+cambios en esta sub-fase), detener o revertir esta unidad no afecta en
+ningún momento al worker, a MT5 ni a los datos de señales.
+
 ## Checklist de validación contra el VPS real de Contabo
 
 Los puntos 1-5 fueron reportados como validados por el operador contra el

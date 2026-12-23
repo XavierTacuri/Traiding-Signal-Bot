@@ -1,0 +1,68 @@
+# Fase 8 — PLANTILLA, NO INSTALADA. Nadie copió este archivo a
+# /etc/systemd/system ni ejecutó systemctl daemon-reload/enable/start
+# contra ninguna máquina (sección 12 del encargo: "NO activar
+# automáticamente servicios de producción").
+#
+# Reemplace cada __PLACEHOLDER__, copie el resultado a
+# /etc/systemd/system/trading-watchdog.service y siga
+# deploy/linux/README.md antes de habilitarlo contra un VPS real.
+#
+# Por qué NUNCA wine (el detalle que importa de esta plantilla):
+# app.monitoring.watchdog nunca importa MetaTrader5 ni abre una conexión a
+# MT5 — su propio docstring lo deja explícito: es un proceso Linux
+# independiente que solo lee SQLite y envía HTTP a Telegram, precisamente
+# para poder razonarse y probarse sin MT5 ni un worker real. Ejecutarlo
+# bajo wine (como ocurrió en una instalación observada en Contabo,
+# ExecStart=/usr/bin/wine .../python.exe -u -m app.monitoring.watchdog)
+# no aporta nada y expone al proceso a la capa de sincronización IPC de
+# wine<->wineserver que comparte el mismo WINEPREFIX que el worker — la
+# hipótesis mejor respaldada (no confirmada sin acceso directo al VPS) del
+# bloqueo observado (WCHAN=pipe_read, CPU sin avance, >18h sin heartbeats
+# mientras la unidad seguía "active (running)"). Esta plantilla invoca el
+# Python nativo de Linux (__VENV_PYTHON_LINUX_PATH__), nunca wine.
+[Unit]
+Description=Trading Signal Bot - watchdog (Fase 8, Python nativo, sin Wine)
+After=network-online.target trading-signal-bot-worker.service
+Wants=network-online.target
+# Mismo límite acotado de reinicios que el worker (ver
+# trading-signal-bot-worker.service.template): nunca un ciclo infinito.
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=__SERVICE_USER__
+WorkingDirectory=__REPO_ROOT__
+# El mismo archivo de entorno que usa el worker (DATABASE_PATH,
+# TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, ...) — nunca uno separado ni un
+# valor de validación/prueba: antes de instalar esta unidad, confirme con
+# `systemctl show -p Environment,EnvironmentFiles trading-watchdog` (tras
+# un primer arranque) o `cat /proc/<PID>/environ` que DATABASE_PATH
+# coincide con el de producción, no con una ruta de phase8-validation/.
+EnvironmentFile=-__ENV_FILE__
+
+ExecStart=__VENV_PYTHON_LINUX_PATH__ -u -m app.monitoring.watchdog
+
+# Supervisión real de systemd (no solo "el proceso sigue vivo"): si el
+# bucle principal (app/monitoring/watchdog.py:main()) deja de llamar a
+# sd_notify(WATCHDOG=1) durante más de WatchdogSec, systemd reinicia la
+# unidad — detecta un proceso congelado, no solo uno que terminó. El
+# margen (4x WATCHDOG_CHECK_INTERVAL_SECONDS por defecto, 60s) absorbe
+# reintentos normales de Telegram y el busy_timeout de SQLite sin generar
+# falsos positivos; ver app/monitoring/watchdog.py:_notify_systemd().
+WatchdogSec=240
+
+# Nunca al journal por defecto (section de esta fase: eliminar la
+# ambigüedad de si un bloqueo observado es E/S de logging contra un pipe
+# hacia journald o algo interno del propio proceso) — un archivo regular
+# nunca bloquea un read() de pipe.
+StandardInput=null
+StandardOutput=append:__REPO_ROOT__/logs/watchdog-stdout.log
+StandardError=append:__REPO_ROOT__/logs/watchdog-stderr.log
+
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
