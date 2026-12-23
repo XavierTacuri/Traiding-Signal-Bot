@@ -167,21 +167,30 @@ class HeartbeatService:
         """Fase 8: the only fields app/monitoring/watchdog.py's ``evaluate()``
         actually consumes, mirrored from the same ``snapshot`` just upserted
         into SQLite above — the two can never disagree with each other.
-        Best-effort: a failed write here must never break the worker's own
-        heartbeat tick (section: this side-channel is additive, not a new
-        single point of failure)."""
+        ``.astimezone(UTC)`` before serializing mirrors
+        app/monitoring/heartbeat_repository.py's own ``_iso()`` exactly: the
+        default clock already returns UTC, but a non-UTC-but-aware clock
+        (as some tests use) must still normalize the same way on both sides,
+        rather than silently differing on offset while the SQLite row
+        always normalizes. Best-effort: a failed write here must never
+        break the worker's own heartbeat tick (section: this side-channel
+        is additive, not a new single point of failure)."""
         if self._heartbeat_file is None:
             return
+
+        def _iso(value: datetime) -> str:
+            return value.astimezone(UTC).isoformat()
+
         try:
             write_json_atomic(self._heartbeat_file, {
-                "recorded_at_utc": snapshot.recorded_at_utc.isoformat(),
+                "recorded_at_utc": _iso(snapshot.recorded_at_utc),
                 "status": str(snapshot.status),
                 "last_cycle_started_at_utc": (
-                    snapshot.last_cycle_started_at_utc.isoformat()
+                    _iso(snapshot.last_cycle_started_at_utc)
                     if snapshot.last_cycle_started_at_utc else None
                 ),
                 "last_cycle_finished_at_utc": (
-                    snapshot.last_cycle_finished_at_utc.isoformat()
+                    _iso(snapshot.last_cycle_finished_at_utc)
                     if snapshot.last_cycle_finished_at_utc else None
                 ),
                 "mt5_connection_state": snapshot.mt5_connection_state,

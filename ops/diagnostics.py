@@ -5,9 +5,21 @@ out to a local tool (``git``, ``pip``) — none of them need a live MT5 session
 or a real Telegram credential, so this command must be runnable on a laptop
 with no broker account at all, which is deliberate (section 13: "no requerir
 una cuenta real para ejecutar las comprobaciones que puedan hacerse
-offline"). It reuses ``app.monitoring.watchdog.read_heartbeat`` (Fase 5,
-unchanged) rather than re-implementing a second way to read that row, and
-``app.repositories.migrations`` (Fase 4, unchanged) for the schema version.
+offline"). It uses ``app.repositories.migrations`` (Fase 4, unchanged) for
+the schema version.
+
+Fase 8 (aislamiento SQLite del watchdog) changed what
+``app.monitoring.watchdog.read_heartbeat`` means: it now reads the
+watchdog's own small JSON file, never ``signals.db``, so it is no longer
+the right tool for what this module has always actually wanted — the
+*worker's* ``heartbeats`` SQLite row, read offline from any machine, for a
+`heartbeats` table that app/monitoring/heartbeat_service.py still writes
+unchanged. ``_read_worker_heartbeat_row`` below reproduces exactly the
+read-only, single-SELECT, open/close-every-call logic ``read_heartbeat``
+used before Fase 8 (this file's own regression suite — test/test_ops_
+diagnostics.py — pinned that exact behaviour and is what caught the
+mismatch) rather than importing a function whose contract changed out
+from under it.
 
 Nothing printed by this module ever includes ``TELEGRAM_BOT_TOKEN``,
 ``TELEGRAM_CHAT_ID`` or any other credential — it never reads those fields
@@ -33,8 +45,46 @@ from enum import StrEnum
 from pathlib import Path
 
 from app.monitoring.models import WorkerStatus
-from app.monitoring.watchdog import HeartbeatRow, read_heartbeat
+from app.monitoring.watchdog import HeartbeatRow
 from app.repositories.migrations import SCHEMA_VERSION, current_version
+
+
+def _read_worker_heartbeat_row(path: str | Path) -> HeartbeatRow | None:
+    """Read-only: opens its own connection, issues a single SELECT, closes.
+    Returns None if the database/table/row does not exist yet. Deliberately
+    only guards against that (``sqlite3.OperationalError``) — a genuinely
+    *corrupt* file still opens but fails with ``sqlite3.DatabaseError`` on
+    the SELECT, which is left to propagate to ``_heartbeat_items``'s own
+    try/except, exactly as this module already expected before Fase 8."""
+    try:
+        # as_uri() yields a correct file:// URI on both Windows ("D:\..." ->
+        # "file:///D:/...") and POSIX; building one by hand from a bare
+        # Windows path would mangle the drive letter and backslashes.
+        uri = f"{Path(path).resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    except sqlite3.OperationalError:
+        return None  # file does not exist yet
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute("SELECT * FROM heartbeats WHERE id = 1").fetchone()
+    except sqlite3.OperationalError:
+        return None  # table not migrated yet
+    finally:
+        conn.close()
+    if row is None:
+        return None
+
+    def parse(value: str | None) -> datetime | None:
+        return datetime.fromisoformat(value) if value is not None else None
+
+    return HeartbeatRow(
+        recorded_at_utc=parse(row["recorded_at_utc"]), status=row["status"],
+        last_cycle_started_at_utc=parse(row["last_cycle_started_at_utc"]),
+        last_cycle_finished_at_utc=parse(row["last_cycle_finished_at_utc"]),
+        mt5_connection_state=row["mt5_connection_state"],
+        mt5_consecutive_failures=row["mt5_consecutive_failures"],
+        sqlite_ok=bool(row["sqlite_ok"]), outbox_failed_count=row["outbox_failed_count"],
+    )
 
 
 class DiagnosticStatus(StrEnum):
@@ -94,12 +144,12 @@ def _pip_check(deep: bool) -> DiagnosticItem:
 
 def _heartbeat_items(database_path: Path, stale_after_seconds: float, outbox_failed_threshold: int) -> list[DiagnosticItem]:
     try:
-        heartbeat: HeartbeatRow | None = read_heartbeat(database_path)
+        heartbeat: HeartbeatRow | None = _read_worker_heartbeat_row(database_path)
     except sqlite3.DatabaseError:
-        # read_heartbeat() (Fase 5, unchanged) only guards against a missing
+        # _read_worker_heartbeat_row only guards against a missing
         # file/table; a *corrupt* file still opens but fails on the SELECT
         # with "file is not a database". Handled defensively here, on the
-        # new Fase 7 side, rather than touching Fase 5's watchdog module.
+        # Fase 7 side, rather than inside that helper.
         not_verified = DiagnosticStatus.NOT_VERIFIED
         return [
             DiagnosticItem("worker_heartbeat", not_verified, "no se pudo leer: la base parece corrupta"),
