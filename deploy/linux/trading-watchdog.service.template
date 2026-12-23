@@ -49,11 +49,14 @@ WorkingDirectory=__REPO_ROOT__
 EnvironmentFile=-__ENV_FILE__
 
 # Guarda mecánica contra el incidente real observado en Contabo (auditoría
-# de PR #12): DATABASE_PATH apuntando, en el entorno vigente, a una ruta
-# de validación/smoke-test en vez de a la base de producción. No sustituye
-# la verificación manual de arriba — falla rápido y en voz alta en vez de
-# arrancar silenciosamente contra la base equivocada.
-ExecStartPre=/bin/sh -c 'case "$DATABASE_PATH" in *phase8-validation*|*worker_smoke*|*smoke_test*) echo "ERROR: DATABASE_PATH ($DATABASE_PATH) parece una ruta de validacion/smoke-test, no de produccion. Abortando arranque." >&2; exit 1;; esac'
+# de PR #12): alguna ruta apuntando, en el entorno vigente, a una ruta de
+# validación/smoke-test en vez de a la de producción. Extendida (auditoría
+# del PR de aislamiento SQLite) a las tres rutas que esta unidad realmente
+# usa — DATABASE_PATH ya no es ninguna de ellas, pero se deja en la lista
+# por si algún .env residual todavía la define para otro propósito. No
+# sustituye la verificación manual de arriba — falla rápido y en voz alta
+# en vez de arrancar silenciosamente contra la ruta equivocada.
+ExecStartPre=/bin/sh -c 'for v in "DATABASE_PATH=$DATABASE_PATH" "WATCHDOG_HEARTBEAT_FILE=$WATCHDOG_HEARTBEAT_FILE" "WATCHDOG_ALERTS_DATABASE_PATH=$WATCHDOG_ALERTS_DATABASE_PATH" "WATCHDOG_DAILY_INCIDENTS_FILE=$WATCHDOG_DAILY_INCIDENTS_FILE"; do case "$v" in *phase8-validation*|*worker_smoke*|*smoke_test*) echo "ERROR: $v parece una ruta de validacion/smoke-test, no de produccion. Abortando arranque." >&2; exit 1;; esac; done'
 
 ExecStart=__VENV_PYTHON_LINUX_PATH__ -u -m app.monitoring.watchdog
 
