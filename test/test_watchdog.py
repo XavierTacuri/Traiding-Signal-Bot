@@ -18,6 +18,7 @@ from app.monitoring.watchdog import (
     SCANNER_PROGRESS_KEY,
     SQLITE_KEY,
     HeartbeatRow,
+    _notify_systemd,
     apply_judgments,
     evaluate,
     main,
@@ -386,3 +387,124 @@ def test_main_runs_a_single_check_cycle_and_exits_cleanly(tmp_path, monkeypatch)
     exit_code = main(["--once"])
 
     assert exit_code == 0
+
+
+# --- PR #12: resiliencia del bucle + sd_notify ------------------------------
+#
+# Reproduce, a nivel de pruebas, la corrección del incidente de Contabo
+# (trading-watchdog.service "active (running)" con WCHAN=pipe_read durante
+# >18h sin heartbeats nuevos): un ciclo que falla no debe poder tumbar el
+# proceso, y systemd debe recibir una señal de vida real (no solo "el
+# proceso existe") en cada vuelta que de verdad termina.
+
+def test_notify_systemd_is_a_no_op_without_notify_socket(monkeypatch):
+    monkeypatch.delenv("NOTIFY_SOCKET", raising=False)
+    _notify_systemd("WATCHDOG=1")  # must not raise
+
+
+def test_notify_systemd_sends_a_real_datagram_when_notify_socket_is_set(tmp_path, monkeypatch):
+    """CI runs this suite on windows-latest (see .github/workflows/ci.yml),
+    where AF_UNIX SOCK_DGRAM support is inconsistent across builds — this
+    is a platform-capability gap, not a logic bug, so it is skipped rather
+    than failed when the real target (a Linux systemd host) isn't the one
+    running it."""
+    import socket
+
+    if not hasattr(socket, "AF_UNIX"):
+        pytest.skip("AF_UNIX no disponible en esta plataforma")
+
+    socket_path = str(tmp_path / "notify.sock")
+    try:
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        server.bind(socket_path)
+    except OSError as exc:
+        pytest.skip(f"AF_UNIX SOCK_DGRAM no soportado en esta plataforma: {exc}")
+    server.settimeout(2.0)
+    try:
+        monkeypatch.setenv("NOTIFY_SOCKET", socket_path)
+        _notify_systemd("WATCHDOG=1")
+        received, _ = server.recvfrom(1024)
+        assert received == b"WATCHDOG=1"
+    finally:
+        server.close()
+
+
+def test_notify_systemd_swallows_errors_against_a_nonexistent_socket(tmp_path, monkeypatch):
+    """A stale/wrong NOTIFY_SOCKET must never crash the watchdog loop."""
+    monkeypatch.setenv("NOTIFY_SOCKET", str(tmp_path / "does_not_exist.sock"))
+    _notify_systemd("WATCHDOG=1")  # must not raise
+
+
+def _prepare_tmp_database(tmp_path) -> str:
+    """Every main()-level test needs a real-but-disposable DATABASE_PATH —
+    AlertRepository opens a connection at startup regardless of whether
+    run_check_cycle ever gets that far, and must never touch the real
+    data/signals.db as a side effect of running the test suite."""
+    import sqlite3
+
+    from app.repositories.migrations import apply_migrations
+
+    db_path = tmp_path / "signals.db"
+    conn = sqlite3.connect(str(db_path))
+    apply_migrations(conn)
+    conn.close()
+    return str(db_path)
+
+
+def test_main_once_sends_ready_and_watchdog_pings(tmp_path, monkeypatch):
+    sent: list[str] = []
+    monkeypatch.setattr(watchdog_module, "_notify_systemd", sent.append)
+    monkeypatch.setattr(watchdog_module.settings, "DATABASE_PATH", _prepare_tmp_database(tmp_path))
+    monkeypatch.setattr(watchdog_module.settings, "TELEGRAM_BOT_TOKEN", "")
+    monkeypatch.setattr(watchdog_module.settings, "TELEGRAM_CHAT_ID", "")
+    monkeypatch.setattr(watchdog_module, "add_rotating_file_handler", lambda *a, **k: None)
+
+    exit_code = main(["--once"])
+
+    assert exit_code == 0
+    assert sent == ["READY=1", "WATCHDOG=1"]
+
+
+def test_main_once_survives_an_exception_inside_the_check_cycle(tmp_path, monkeypatch, caplog):
+    """The one component meant to notice everything else failing must not
+    itself die from an unexpected error in a single check cycle — that
+    would silently leave nothing watching the worker at all."""
+    monkeypatch.setattr(watchdog_module, "_notify_systemd", lambda *_: None)
+    monkeypatch.setattr(watchdog_module.settings, "DATABASE_PATH", _prepare_tmp_database(tmp_path))
+    monkeypatch.setattr(watchdog_module.settings, "TELEGRAM_BOT_TOKEN", "")
+    monkeypatch.setattr(watchdog_module.settings, "TELEGRAM_CHAT_ID", "")
+    monkeypatch.setattr(watchdog_module, "add_rotating_file_handler", lambda *a, **k: None)
+
+    import sqlite3
+
+    def _boom(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(watchdog_module, "run_check_cycle", _boom)
+
+    with caplog.at_level("ERROR", logger="forex_signal_watchdog"):
+        exit_code = main(["--once"])
+
+    assert exit_code == 0
+    assert "fallo inesperado en el ciclo de verificación" in caplog.text
+
+
+def test_main_loop_pings_watchdog_again_after_a_failed_cycle(tmp_path, monkeypatch):
+    """Even a handled failure must still count as 'the loop is alive, not
+    frozen' — only a genuinely stuck iteration (no I/O in _notify_systemd
+    itself) may ever skip this ping."""
+    sent: list[str] = []
+    monkeypatch.setattr(watchdog_module, "_notify_systemd", sent.append)
+    monkeypatch.setattr(watchdog_module.settings, "DATABASE_PATH", _prepare_tmp_database(tmp_path))
+    monkeypatch.setattr(watchdog_module.settings, "TELEGRAM_BOT_TOKEN", "")
+    monkeypatch.setattr(watchdog_module.settings, "TELEGRAM_CHAT_ID", "")
+    monkeypatch.setattr(watchdog_module, "add_rotating_file_handler", lambda *a, **k: None)
+    monkeypatch.setattr(
+        watchdog_module, "run_check_cycle",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+
+    exit_code = main(["--once"])
+
+    assert exit_code == 0
+    assert sent == ["READY=1", "WATCHDOG=1"]
