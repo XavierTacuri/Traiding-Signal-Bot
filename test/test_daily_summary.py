@@ -47,7 +47,7 @@ async def test_disabled_by_default_sends_nothing(tmp_path):
     database = Database(tmp_path / "s.db")
     notifier = _Notifier()
     service = DailySummaryService(HeartbeatRepository(database), SQLiteSignalRepository(database),
-                                   notifier, tmp_path / "s.db", config=_config(DAILY_SUMMARY_ENABLED=False),
+                                   notifier, tmp_path / "daily_incidents.json", config=_config(DAILY_SUMMARY_ENABLED=False),
                                    clock=lambda: datetime(2026, 1, 1, 8, tzinfo=UTC))
     sent = await service.maybe_send()
     assert sent is False
@@ -59,7 +59,7 @@ async def test_not_sent_before_the_configured_local_time(tmp_path):
     database = Database(tmp_path / "s.db")
     notifier = _Notifier()
     service = DailySummaryService(HeartbeatRepository(database), SQLiteSignalRepository(database),
-                                   notifier, tmp_path / "s.db", config=_config(),
+                                   notifier, tmp_path / "daily_incidents.json", config=_config(),
                                    clock=lambda: datetime(2026, 1, 1, 6, tzinfo=UTC))
     assert await service.maybe_send() is False
     assert notifier.sent == []
@@ -70,7 +70,7 @@ async def test_sent_once_past_the_configured_time_and_not_sent_again_same_day(tm
     database = Database(tmp_path / "s.db")
     notifier = _Notifier()
     service = DailySummaryService(HeartbeatRepository(database), SQLiteSignalRepository(database),
-                                   notifier, tmp_path / "s.db", config=_config(),
+                                   notifier, tmp_path / "daily_incidents.json", config=_config(),
                                    clock=lambda: datetime(2026, 1, 1, 8, tzinfo=UTC))
 
     first = await service.maybe_send()
@@ -86,7 +86,7 @@ async def test_a_failed_send_is_not_marked_sent_and_can_retry_later_the_same_day
     database = Database(tmp_path / "s.db")
     notifier = _Notifier(fail=True)
     service = DailySummaryService(HeartbeatRepository(database), SQLiteSignalRepository(database),
-                                   notifier, tmp_path / "s.db", config=_config(),
+                                   notifier, tmp_path / "daily_incidents.json", config=_config(),
                                    clock=lambda: datetime(2026, 1, 1, 8, tzinfo=UTC))
 
     first = await service.maybe_send()
@@ -109,7 +109,7 @@ async def test_message_reports_signals_generated_and_closed_on_the_report_date_o
                          100.0, 2.0, "TAKE_PROFIT", None)
 
     message = await DailySummaryService(
-        HeartbeatRepository(database), signals, _Notifier(), tmp_path / "s.db", config=_config(),
+        HeartbeatRepository(database), signals, _Notifier(), tmp_path / "daily_incidents.json", config=_config(),
         clock=lambda: datetime(2026, 1, 1, 8, tzinfo=UTC),
     ).build_message(date(2026, 1, 1))
 
@@ -123,10 +123,78 @@ async def test_message_reports_signals_generated_and_closed_on_the_report_date_o
 async def test_message_shows_nd_when_heartbeat_has_never_been_written(tmp_path):
     database = Database(tmp_path / "s.db")
     service = DailySummaryService(HeartbeatRepository(database), SQLiteSignalRepository(database),
-                                   _Notifier(), tmp_path / "s.db", config=_config(),
+                                   _Notifier(), tmp_path / "daily_incidents.json", config=_config(),
                                    clock=lambda: datetime(2026, 1, 1, 8, tzinfo=UTC))
     message = await service.build_message(date(2026, 1, 1))
     assert "Estado general: N/D" in message
+
+
+# --- Fase 8 (aislamiento SQLite del watchdog): el contador de incidentes
+# críticos ya no viene de una conexión SQLite propia (AlertRepository
+# contra la misma signals.db que el watchdog usaba antes del aislamiento)
+# sino del archivo JSON que app/monitoring/watchdog.py publica cada ciclo
+# (WATCHDOG_DAILY_INCIDENTS_FILE). ------------------------------------------
+
+def test_count_critical_incidents_today_reads_a_matching_published_file(tmp_path):
+    from app.core.atomic_file import write_json_atomic
+
+    counter_path = tmp_path / "daily_incidents.json"
+    write_json_atomic(counter_path, {"date_utc": "2026-01-01", "critical_incidents": 3})
+    database = Database(tmp_path / "s.db")
+    service = DailySummaryService(HeartbeatRepository(database), SQLiteSignalRepository(database),
+                                   _Notifier(), counter_path, config=_config())
+
+    assert service._count_critical_incidents_today(date(2026, 1, 1)) == 3
+
+
+def test_count_critical_incidents_today_is_nd_for_a_stale_date(tmp_path):
+    """The file exists but describes a different day (e.g. the watchdog
+    hasn't ticked yet today) — must never silently report yesterday's
+    count as today's, nor fabricate a 0."""
+    from app.core.atomic_file import write_json_atomic
+
+    counter_path = tmp_path / "daily_incidents.json"
+    write_json_atomic(counter_path, {"date_utc": "2025-12-31", "critical_incidents": 5})
+    database = Database(tmp_path / "s.db")
+    service = DailySummaryService(HeartbeatRepository(database), SQLiteSignalRepository(database),
+                                   _Notifier(), counter_path, config=_config())
+
+    assert service._count_critical_incidents_today(date(2026, 1, 1)) == "N/D"
+
+
+def test_count_critical_incidents_today_is_nd_for_a_missing_file(tmp_path):
+    database = Database(tmp_path / "s.db")
+    service = DailySummaryService(HeartbeatRepository(database), SQLiteSignalRepository(database),
+                                   _Notifier(), tmp_path / "does_not_exist.json", config=_config())
+
+    assert service._count_critical_incidents_today(date(2026, 1, 1)) == "N/D"
+
+
+@pytest.mark.asyncio
+async def test_build_message_reports_the_real_count_when_the_file_matches(tmp_path):
+    from app.core.atomic_file import write_json_atomic
+
+    counter_path = tmp_path / "daily_incidents.json"
+    write_json_atomic(counter_path, {"date_utc": "2026-01-01", "critical_incidents": 2})
+    database = Database(tmp_path / "s.db")
+    message = await DailySummaryService(
+        HeartbeatRepository(database), SQLiteSignalRepository(database), _Notifier(), counter_path,
+        config=_config(), clock=lambda: datetime(2026, 1, 1, 8, tzinfo=UTC),
+    ).build_message(date(2026, 1, 1))
+
+    assert "Incidentes críticos: 2" in message
+
+
+@pytest.mark.asyncio
+async def test_build_message_reports_nd_when_no_counter_file_was_published_yet(tmp_path):
+    database = Database(tmp_path / "s.db")
+    message = await DailySummaryService(
+        HeartbeatRepository(database), SQLiteSignalRepository(database), _Notifier(),
+        tmp_path / "does_not_exist.json", config=_config(),
+        clock=lambda: datetime(2026, 1, 1, 8, tzinfo=UTC),
+    ).build_message(date(2026, 1, 1))
+
+    assert "Incidentes críticos: N/D" in message
 
 
 @pytest.mark.asyncio
@@ -137,7 +205,7 @@ async def test_respects_the_configured_timezone_for_the_send_time_check(tmp_path
     database = Database(tmp_path / "s.db")
     notifier = _Notifier()
     service = DailySummaryService(
-        HeartbeatRepository(database), SQLiteSignalRepository(database), notifier, tmp_path / "s.db",
+        HeartbeatRepository(database), SQLiteSignalRepository(database), notifier, tmp_path / "daily_incidents.json",
         config=_config(DAILY_SUMMARY_TIMEZONE="America/Bogota"),  # UTC-5, no DST
         clock=lambda: datetime(2026, 1, 1, 11, 0, tzinfo=UTC),  # 06:00 local
     )

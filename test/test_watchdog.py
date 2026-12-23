@@ -23,6 +23,7 @@ from app.monitoring.watchdog import (
     evaluate,
     main,
     read_heartbeat,
+    write_daily_incident_count,
 )
 
 
@@ -331,38 +332,155 @@ def test_outbox_with_a_couple_of_failures_is_not_yet_alerted():
     assert judgments[OUTBOX_KEY] is None
 
 
-# --- read_heartbeat ---------------------------------------------------------
+# --- read_heartbeat (Fase 8: JSON file, no SQLite) --------------------------
+#
+# Replaces the earlier SQLite-backed tests (Fase 5) now that
+# app.monitoring.watchdog never opens a connection to signals.db at all —
+# see app/core/atomic_file.py and the "Aislamiento SQLite del watchdog"
+# section of deploy/linux/README.md.
 
 def test_read_heartbeat_returns_none_for_a_missing_file(tmp_path):
-    assert read_heartbeat(tmp_path / "does_not_exist.db") is None
+    assert read_heartbeat(tmp_path / "does_not_exist.json") is None
 
 
-def test_read_heartbeat_returns_none_for_a_file_without_the_table(tmp_path):
-    import sqlite3
-
-    path = tmp_path / "empty.db"
-    sqlite3.connect(str(path)).close()
+def test_read_heartbeat_returns_none_for_invalid_json(tmp_path):
+    path = tmp_path / "heartbeat.json"
+    path.write_text("{not valid json", encoding="utf-8")
     assert read_heartbeat(path) is None
 
 
-@pytest.mark.asyncio
-async def test_read_heartbeat_reads_back_a_real_upsert(tmp_path):
-    from app.monitoring.heartbeat_repository import HeartbeatRepository
-    from app.monitoring.models import HeartbeatSnapshot, WorkerStatus
-    from app.repositories.database import Database
+def test_read_heartbeat_returns_none_for_a_missing_required_field(tmp_path):
+    from app.core.atomic_file import write_json_atomic
 
-    path = tmp_path / "s.db"
-    database = Database(path)
-    await HeartbeatRepository(database).upsert(HeartbeatSnapshot(
-        instance_id="abc", recorded_at_utc=datetime(2026, 1, 1, tzinfo=UTC),
-        status=WorkerStatus.DEGRADED, mt5_connection_state="RECONNECTING",
-    ))
-    await database.close()
+    path = tmp_path / "heartbeat.json"
+    write_json_atomic(path, {"status": "HEALTHY"})  # missing recorded_at_utc
+    assert read_heartbeat(path) is None
+
+
+def test_read_heartbeat_reads_back_a_real_atomic_write(tmp_path):
+    from app.core.atomic_file import write_json_atomic
+
+    path = tmp_path / "heartbeat.json"
+    write_json_atomic(path, {
+        "recorded_at_utc": "2026-01-01T00:00:00+00:00", "status": "DEGRADED",
+        "last_cycle_started_at_utc": None, "last_cycle_finished_at_utc": None,
+        "mt5_connection_state": "RECONNECTING", "mt5_consecutive_failures": 2,
+        "sqlite_ok": True, "outbox_failed_count": 0,
+    })
 
     row = read_heartbeat(path)
+
     assert row is not None
     assert row.status == "DEGRADED"
     assert row.mt5_connection_state == "RECONNECTING"
+    assert row.mt5_consecutive_failures == 2
+
+
+@pytest.mark.asyncio
+async def test_read_heartbeat_reads_back_what_heartbeat_service_actually_publishes(tmp_path):
+    """End-to-end: app/monitoring/heartbeat_service.py's own tick() ->
+    app/monitoring/watchdog.py's own read_heartbeat(), with no SQLite in
+    between — the real production round trip, not a hand-built payload."""
+    from app.monitoring.heartbeat_service import HeartbeatService
+    from app.monitoring.worker_state import WorkerRuntimeState
+    from app.repositories.database import Database
+
+    heartbeat_file = tmp_path / "ops_state" / "watchdog_heartbeat.json"
+    database = Database(tmp_path / "s.db")
+    state = WorkerRuntimeState(instance_id="abc", started_at_utc=datetime(2026, 1, 1, tzinfo=UTC))
+    now = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    state.cycle_started(now)
+    state.cycle_finished(now, success=True)
+    service = HeartbeatService(database, state, heartbeat_file=heartbeat_file, clock=lambda: now)
+
+    await service.tick()
+    await database.close()
+
+    row = read_heartbeat(heartbeat_file)
+    assert row is not None
+    assert row.recorded_at_utc == now
+    assert row.status == "HEALTHY"
+    assert row.last_cycle_started_at_utc == now
+    assert row.outbox_failed_count == 0
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_service_without_heartbeat_file_configured_writes_nothing(tmp_path):
+    """Backward compatibility: every caller that doesn't pass
+    heartbeat_file= (every pre-Fase-8 test, and any future one that
+    doesn't care) must see no new file appear — this is strictly additive."""
+    from app.monitoring.heartbeat_service import HeartbeatService
+    from app.monitoring.worker_state import WorkerRuntimeState
+    from app.repositories.database import Database
+
+    database = Database(tmp_path / "s.db")
+    state = WorkerRuntimeState(instance_id="abc", started_at_utc=datetime(2026, 1, 1, tzinfo=UTC))
+    service = HeartbeatService(database, state, clock=lambda: datetime(2026, 1, 1, tzinfo=UTC))
+
+    await service.tick()
+    await database.close()
+
+    assert list(tmp_path.glob("*.json")) == []
+
+
+# --- write_daily_incident_count (Fase 8: counter exchange without shared
+# SQLite between Wine and native Linux) -------------------------------------
+
+def test_write_daily_incident_count_publishes_zero_with_no_open_incidents(tmp_path):
+    import json
+
+    from app.monitoring.alerts import AlertRepository
+
+    repo = AlertRepository(tmp_path / "alerts.db")
+    path = tmp_path / "daily_incidents.json"
+    now = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+
+    write_daily_incident_count(repo, path, clock=lambda: now)
+
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data == {"date_utc": "2026-01-01", "critical_incidents": 0}
+    repo.close()
+
+
+def test_write_daily_incident_count_reflects_open_critical_incidents_today():
+    import json
+    import tempfile
+    from pathlib import Path
+
+    from app.monitoring.alerts import AlertManager, AlertRepository
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        now = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+        repo = AlertRepository(tmp / "alerts.db")
+        manager = AlertManager(repo, lambda _text: True, _config(), clock=lambda: now)
+        manager.raise_alert("heartbeat", "worker", AlertSeverity.CRITICAL, "worker down")
+        manager.raise_alert("sqlite", "sqlite", AlertSeverity.CRITICAL, "sqlite error")
+        manager.raise_alert("mt5_connection", "mt5", AlertSeverity.WARNING, "degraded")  # not CRITICAL
+
+        write_daily_incident_count(repo, tmp / "daily_incidents.json", clock=lambda: now)
+
+        data = json.loads((tmp / "daily_incidents.json").read_text(encoding="utf-8"))
+        assert data == {"date_utc": "2026-01-01", "critical_incidents": 2}
+        repo.close()
+
+
+def _patch_watchdog_paths(monkeypatch, tmp_path) -> None:
+    """Every main()-level test needs its own disposable, isolated set of
+    paths — Fase 8 (aislamiento SQLite): AlertRepository now creates its
+    own private schema on open (no migrations fixture needed any more),
+    and the heartbeat file is allowed to simply not exist yet (the same
+    "no heartbeat yet" state the startup grace period already handles).
+    None of this must ever touch the real data/signals.db."""
+    monkeypatch.setattr(watchdog_module.settings, "WATCHDOG_HEARTBEAT_FILE",
+                         str(tmp_path / "watchdog_heartbeat.json"))
+    monkeypatch.setattr(watchdog_module.settings, "WATCHDOG_ALERTS_DATABASE_PATH",
+                         str(tmp_path / "watchdog_alerts.db"))
+    monkeypatch.setattr(watchdog_module.settings, "WATCHDOG_DAILY_INCIDENTS_FILE",
+                         str(tmp_path / "watchdog_daily_incidents.json"))
+    monkeypatch.setattr(watchdog_module.settings, "TELEGRAM_BOT_TOKEN", "")
+    monkeypatch.setattr(watchdog_module.settings, "TELEGRAM_CHAT_ID", "")
+    monkeypatch.setattr(watchdog_module, "add_rotating_file_handler", lambda *a, **k: None)
 
 
 # --- main() CLI entry point -------------------------------------------------
@@ -370,23 +488,30 @@ async def test_read_heartbeat_reads_back_a_real_upsert(tmp_path):
 def test_main_runs_a_single_check_cycle_and_exits_cleanly(tmp_path, monkeypatch):
     """python -m app.monitoring.watchdog --once: must run, log, and return
     without touching real MT5, real Telegram, or the production database."""
-    import sqlite3
-
-    from app.repositories.migrations import apply_migrations
-
-    db_path = tmp_path / "signals.db"
-    conn = sqlite3.connect(str(db_path))
-    apply_migrations(conn)
-    conn.close()
-
-    monkeypatch.setattr(watchdog_module.settings, "DATABASE_PATH", str(db_path))
-    monkeypatch.setattr(watchdog_module.settings, "TELEGRAM_BOT_TOKEN", "")
-    monkeypatch.setattr(watchdog_module.settings, "TELEGRAM_CHAT_ID", "")
-    monkeypatch.setattr(watchdog_module, "add_rotating_file_handler", lambda *a, **k: None)
+    _patch_watchdog_paths(monkeypatch, tmp_path)
 
     exit_code = main(["--once"])
 
     assert exit_code == 0
+
+
+def test_main_once_writes_the_daily_incident_counter_file(tmp_path, monkeypatch):
+    """Fase 8: a fresh, incident-free run still publishes the counter file
+    (0 critical incidents today) — app/monitoring/daily_summary.py depends
+    on this file existing with today's date to ever report anything other
+    than 'N/D'."""
+    import json
+
+    _patch_watchdog_paths(monkeypatch, tmp_path)
+
+    exit_code = main(["--once"])
+
+    assert exit_code == 0
+    counter_path = tmp_path / "watchdog_daily_incidents.json"
+    assert counter_path.is_file()
+    data = json.loads(counter_path.read_text(encoding="utf-8"))
+    assert data["critical_incidents"] == 0
+    assert data["date_utc"] == datetime.now(UTC).date().isoformat()
 
 
 # --- PR #12: resiliencia del bucle + sd_notify ------------------------------
@@ -435,29 +560,10 @@ def test_notify_systemd_swallows_errors_against_a_nonexistent_socket(tmp_path, m
     _notify_systemd("WATCHDOG=1")  # must not raise
 
 
-def _prepare_tmp_database(tmp_path) -> str:
-    """Every main()-level test needs a real-but-disposable DATABASE_PATH —
-    AlertRepository opens a connection at startup regardless of whether
-    run_check_cycle ever gets that far, and must never touch the real
-    data/signals.db as a side effect of running the test suite."""
-    import sqlite3
-
-    from app.repositories.migrations import apply_migrations
-
-    db_path = tmp_path / "signals.db"
-    conn = sqlite3.connect(str(db_path))
-    apply_migrations(conn)
-    conn.close()
-    return str(db_path)
-
-
 def test_main_once_sends_ready_and_watchdog_pings(tmp_path, monkeypatch):
     sent: list[str] = []
     monkeypatch.setattr(watchdog_module, "_notify_systemd", sent.append)
-    monkeypatch.setattr(watchdog_module.settings, "DATABASE_PATH", _prepare_tmp_database(tmp_path))
-    monkeypatch.setattr(watchdog_module.settings, "TELEGRAM_BOT_TOKEN", "")
-    monkeypatch.setattr(watchdog_module.settings, "TELEGRAM_CHAT_ID", "")
-    monkeypatch.setattr(watchdog_module, "add_rotating_file_handler", lambda *a, **k: None)
+    _patch_watchdog_paths(monkeypatch, tmp_path)
 
     exit_code = main(["--once"])
 
@@ -470,10 +576,7 @@ def test_main_once_survives_an_exception_inside_the_check_cycle(tmp_path, monkey
     itself die from an unexpected error in a single check cycle — that
     would silently leave nothing watching the worker at all."""
     monkeypatch.setattr(watchdog_module, "_notify_systemd", lambda *_: None)
-    monkeypatch.setattr(watchdog_module.settings, "DATABASE_PATH", _prepare_tmp_database(tmp_path))
-    monkeypatch.setattr(watchdog_module.settings, "TELEGRAM_BOT_TOKEN", "")
-    monkeypatch.setattr(watchdog_module.settings, "TELEGRAM_CHAT_ID", "")
-    monkeypatch.setattr(watchdog_module, "add_rotating_file_handler", lambda *a, **k: None)
+    _patch_watchdog_paths(monkeypatch, tmp_path)
 
     import sqlite3
 
@@ -495,13 +598,29 @@ def test_main_loop_pings_watchdog_again_after_a_failed_cycle(tmp_path, monkeypat
     itself) may ever skip this ping."""
     sent: list[str] = []
     monkeypatch.setattr(watchdog_module, "_notify_systemd", sent.append)
-    monkeypatch.setattr(watchdog_module.settings, "DATABASE_PATH", _prepare_tmp_database(tmp_path))
-    monkeypatch.setattr(watchdog_module.settings, "TELEGRAM_BOT_TOKEN", "")
-    monkeypatch.setattr(watchdog_module.settings, "TELEGRAM_CHAT_ID", "")
-    monkeypatch.setattr(watchdog_module, "add_rotating_file_handler", lambda *a, **k: None)
+    _patch_watchdog_paths(monkeypatch, tmp_path)
     monkeypatch.setattr(
         watchdog_module, "run_check_cycle",
         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+
+    exit_code = main(["--once"])
+
+    assert exit_code == 0
+    assert sent == ["READY=1", "WATCHDOG=1"]
+
+
+def test_main_once_survives_a_failure_publishing_the_daily_incident_counter(tmp_path, monkeypatch):
+    """Fase 8: a failure writing WATCHDOG_DAILY_INCIDENTS_FILE must never
+    take down the main loop, and must never be reported as if the check
+    cycle itself (judgments) had failed — the two try/excepts in main()
+    are independent on purpose."""
+    sent: list[str] = []
+    monkeypatch.setattr(watchdog_module, "_notify_systemd", sent.append)
+    _patch_watchdog_paths(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        watchdog_module, "write_daily_incident_count",
+        lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")),
     )
 
     exit_code = main(["--once"])

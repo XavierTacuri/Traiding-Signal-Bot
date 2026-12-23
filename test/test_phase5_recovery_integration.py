@@ -133,12 +133,18 @@ def test_watchdog_restart_recognizes_the_open_incident_and_does_not_duplicate(tm
 
 @pytest.mark.asyncio
 async def test_a_restarted_watchdog_does_not_affect_signal_or_tracker_state(tmp_path):
-    """Section 16: reading heartbeats/alert_incidents must never write to
-    signals/notification_outbox."""
+    """Section 16, updated for Fase 8's SQLite isolation: the watchdog
+    reads a JSON file (never signals.db at all any more — see
+    app/core/atomic_file.py), so this now exercises the real end-to-end
+    shape: HeartbeatService publishes the file, read_heartbeat() reads
+    it, and signals.db's own rows must still be completely untouched."""
     import sqlite3
 
+    from app.monitoring.heartbeat_service import HeartbeatService
+    from app.monitoring.worker_state import WorkerRuntimeState
 
     path = tmp_path / "signals.db"
+    heartbeat_file = tmp_path / "ops_state" / "watchdog_heartbeat.json"
     database = Database(path)
     signals = SQLiteSignalRepository(database)
     signal_id = await signals.register(SignalRecord(
@@ -146,13 +152,16 @@ async def test_a_restarted_watchdog_does_not_affect_signal_or_tracker_state(tmp_
         entry_price="1.1", stop_loss="1.09", take_profit="1.12", risk_distance="0.01",
         digits=5, created_at_utc=datetime(2026, 1, 1, tzinfo=UTC), status=SignalStatus.ACTIVE,
     ))
-    await database.close()
 
     before = sqlite3.connect(str(path)).execute(
         "SELECT status, result_r FROM signals WHERE id = ?", (signal_id,),
     ).fetchone()
 
-    read_heartbeat(path)  # the watchdog's only read of this file
+    state = WorkerRuntimeState(instance_id="abc", started_at_utc=datetime(2026, 1, 1, tzinfo=UTC))
+    await HeartbeatService(database, state, heartbeat_file=heartbeat_file,
+                            clock=lambda: datetime(2026, 1, 1, tzinfo=UTC)).tick()
+    await database.close()
+    read_heartbeat(heartbeat_file)  # the watchdog's only read, and never of signals.db
 
     after = sqlite3.connect(str(path)).execute(
         "SELECT status, result_r FROM signals WHERE id = ?", (signal_id,),

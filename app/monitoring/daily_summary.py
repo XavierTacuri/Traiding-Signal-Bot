@@ -9,10 +9,24 @@ brief explicitly forbids. A failed send is simply retried the next time
 a confirmed delivery), and if the whole day passes without one succeeding,
 that day's summary is skipped — documented, not hidden.
 
-Only ever reads persisted data (heartbeats, signals, alert_incidents) and
-never fabricates activity for a period the system was not observing
-(section 14: "no inventar actividad... no interpretar los periodos sin
-actividad como disponibilidad garantizada").
+Only ever reads persisted data (heartbeats, signals, the watchdog's daily
+incident counter) and never fabricates activity for a period the system
+was not observing (section 14: "no inventar actividad... no interpretar
+los periodos sin actividad como disponibilidad garantizada").
+
+Fase 8 (aislamiento SQLite del watchdog): ``_count_critical_incidents_
+today`` used to open its own ``AlertRepository`` connection against
+``signals.db`` — the same file the watchdog's ``alert_incidents`` table
+lived in before the isolation. Now that table lives in the watchdog's own
+private database, opening a connection to it from here (inside the
+worker, under Wine) would be the exact cross-VFS risk the isolation
+removes, just read from the other direction. Instead this reads the small
+JSON counter app/monitoring/watchdog.py publishes atomically each cycle
+(``settings.WATCHDOG_DAILY_INCIDENTS_FILE``) — same "N/D when truly
+unknown" convention already used two lines below in ``build_message`` for
+a missing heartbeat, extended here rather than silently reporting 0 for a
+count that was simply never confirmed (missing file, or a stale date from
+before the watchdog's first tick today).
 """
 
 from __future__ import annotations
@@ -20,10 +34,10 @@ from __future__ import annotations
 from datetime import UTC, date, datetime
 from zoneinfo import ZoneInfo
 
+from app.core.atomic_file import read_json_atomic
 from app.core.config import Settings, settings
 from app.core.logger import logger
 from app.models.signal_record import SignalStatus
-from app.monitoring.alerts import AlertRepository
 from app.monitoring.heartbeat_repository import HeartbeatRepository
 from app.repositories.signal_repository import SignalRepository
 
@@ -31,13 +45,13 @@ from app.repositories.signal_repository import SignalRepository
 class DailySummaryService:
     def __init__(
         self, heartbeat_repository: HeartbeatRepository, signal_repository: SignalRepository,
-        notifier: object, alert_db_path: str, config: Settings = settings,
+        notifier: object, daily_incidents_file: str, config: Settings = settings,
         clock=lambda: datetime.now(UTC),
     ) -> None:
         self._heartbeats = heartbeat_repository
         self._signals = signal_repository
         self._notifier = notifier
-        self._alert_db_path = alert_db_path
+        self._daily_incidents_file = daily_incidents_file
         self.config = config
         self._now = clock
 
@@ -90,9 +104,14 @@ class DailySummaryService:
              "disponibilidad garantizada del sistema."),
         ])
 
-    def _count_critical_incidents_today(self, report_date: date) -> int:
-        repository = AlertRepository(self._alert_db_path)
+    def _count_critical_incidents_today(self, report_date: date) -> int | str:
+        """"N/D" if the watchdog hasn't published a count for this exact
+        date yet (file missing, or a stale date left over from before
+        today's first watchdog cycle) — never a silently-wrong 0."""
+        data = read_json_atomic(self._daily_incidents_file)
+        if data is None or data.get("date_utc") != report_date.isoformat():
+            return "N/D"
         try:
-            return repository.count_open_critical_today(report_date.isoformat())
-        finally:
-            repository.close()
+            return int(data["critical_incidents"])
+        except (KeyError, TypeError, ValueError):
+            return "N/D"

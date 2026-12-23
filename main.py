@@ -102,12 +102,12 @@ async def _run() -> None:
     if settings.MONITORING_ENABLED:
         daily_summary = DailySummaryService(
             HeartbeatRepository(database), scanner.signal_repository, scanner.notifier_service,
-            database.path,
+            settings.WATCHDOG_DAILY_INCIDENTS_FILE,
         )
         heartbeat_service = HeartbeatService(
             database, runtime_state, connection=scanner.connection,
             outbox_repository=scanner.outbox_repository, signal_repository=scanner.signal_repository,
-            daily_summary=daily_summary,
+            daily_summary=daily_summary, heartbeat_file=settings.WATCHDOG_HEARTBEAT_FILE,
         )
         heartbeat_task = asyncio.create_task(
             heartbeat_service.run_forever(settings.HEARTBEAT_INTERVAL_SECONDS), name="heartbeat",
@@ -152,6 +152,7 @@ async def _run() -> None:
                     database, runtime_state, connection=scanner.connection,
                     outbox_repository=scanner.outbox_repository,
                     signal_repository=scanner.signal_repository,
+                    heartbeat_file=settings.WATCHDOG_HEARTBEAT_FILE,
                 ).tick()
             except (DatabaseError, sqlite3.Error, OSError, RuntimeError) as exc:
                 # Best-effort: shutdown must proceed regardless of a failed
