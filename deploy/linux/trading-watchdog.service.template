@@ -10,9 +10,13 @@
 # Por qué NUNCA wine (el detalle que importa de esta plantilla):
 # app.monitoring.watchdog nunca importa MetaTrader5 ni abre una conexión a
 # MT5 — su propio docstring lo deja explícito: es un proceso Linux
-# independiente que solo lee SQLite y envía HTTP a Telegram, precisamente
-# para poder razonarse y probarse sin MT5 ni un worker real. Ejecutarlo
-# bajo wine (como ocurrió en una instalación observada en Contabo,
+# independiente que lee un archivo JSON (publicado atómicamente por el
+# worker), mantiene su propia base SQLite privada y envía HTTP a
+# Telegram, precisamente para poder razonarse y probarse sin MT5 ni un
+# worker real. Desde el PR de aislamiento SQLite (ver app/monitoring/
+# watchdog.py y app/core/atomic_file.py) ya no abre NINGUNA conexión a
+# signals.db — ni siquiera la lectura de solo-lectura que sí abría antes.
+# Ejecutarlo bajo wine (como ocurrió en una instalación observada en Contabo,
 # ExecStart=/usr/bin/wine .../python.exe -u -m app.monitoring.watchdog)
 # no aporta nada y expone al proceso a la capa de sincronización IPC de
 # wine<->wineserver que comparte el mismo WINEPREFIX que el worker — la
@@ -34,12 +38,14 @@ Type=notify
 NotifyAccess=main
 User=__SERVICE_USER__
 WorkingDirectory=__REPO_ROOT__
-# El mismo archivo de entorno que usa el worker (DATABASE_PATH,
-# TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, ...) — nunca uno separado ni un
-# valor de validación/prueba: antes de instalar esta unidad, confirme con
-# `systemctl show -p Environment,EnvironmentFiles trading-watchdog` (tras
-# un primer arranque) o `cat /proc/<PID>/environ` que DATABASE_PATH
-# coincide con el de producción, no con una ruta de phase8-validation/.
+# El mismo archivo de entorno que usa el worker (TELEGRAM_BOT_TOKEN,
+# TELEGRAM_CHAT_ID, WATCHDOG_HEARTBEAT_FILE, WATCHDOG_ALERTS_DATABASE_PATH,
+# WATCHDOG_DAILY_INCIDENTS_FILE, ...) — nunca uno separado. DATABASE_PATH
+# ya no es relevante para esta unidad (aislamiento SQLite del watchdog):
+# confirme en su lugar que WATCHDOG_HEARTBEAT_FILE coincide exactamente
+# con el que usa trading-signal-bot-worker.service — si cada unidad
+# resolviera una ruta distinta, el watchdog nunca vería un heartbeat
+# fresco aunque el worker esté sano.
 EnvironmentFile=-__ENV_FILE__
 
 ExecStart=__VENV_PYTHON_LINUX_PATH__ -u -m app.monitoring.watchdog

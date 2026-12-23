@@ -292,7 +292,8 @@ sed \
   | sudo tee /etc/systemd/system/trading-watchdog.service
 
 sudo systemctl daemon-reload
-# Verifique DATABASE_PATH antes de arrancar (ver nota arriba):
+# Verifique WATCHDOG_HEARTBEAT_FILE antes de arrancar (ver "Aislamiento
+# SQLite del watchdog" más abajo — DATABASE_PATH ya no es relevante aquí):
 sudo systemctl show -p Environment,EnvironmentFiles trading-watchdog 2>/dev/null || true
 sudo systemctl enable trading-watchdog.service
 sudo systemctl start trading-watchdog.service
@@ -341,9 +342,52 @@ git checkout <commit-anterior-a-este-PR>
 ```
 
 Dado que `app.monitoring.watchdog` nunca escribe en las tablas que usa el
-worker (solo lee `heartbeats` y escribe en `alert_incidents`, Fase 5, sin
-cambios en esta sub-fase), detener o revertir esta unidad no afecta en
-ningún momento al worker, a MT5 ni a los datos de señales.
+worker, detener o revertir esta unidad no afecta en ningún momento al
+worker, a MT5 ni a los datos de señales. Ver "Aislamiento SQLite del
+watchdog" justo abajo para el estado actual (posterior a PR #12) de qué
+archivos toca exactamente cada proceso.
+
+## Aislamiento SQLite del watchdog (PR de aislamiento, posterior a PR #12)
+
+PR #12 quitó Wine del watchdog pero **dejó sin resolver** el riesgo de
+fondo que motivó esa sub-fase: `app.monitoring.watchdog` seguía abriendo
+conexiones SQLite (lectura de `heartbeats`, lectura/escritura de
+`alert_incidents`) contra el mismo `signals.db` que el worker, bajo Wine,
+escribe en modo WAL — una combinación de VFS (Wine ↔ Linux nativo) sobre
+un mismo archivo WAL que ninguna sesión de desarrollo pudo probar (ver la
+auditoría de compatibilidad de PR #12). Esta sub-fase elimina ese riesgo
+**por diseño**, no por haber conseguido probarlo:
+
+- **`app.monitoring.watchdog` ya no abre NINGUNA conexión a `signals.db`.**
+  Lee `WATCHDOG_HEARTBEAT_FILE` (un JSON pequeño que
+  `app/monitoring/heartbeat_service.py` publica atómicamente — mismo
+  patrón de "escribir a `.tmp`, luego reemplazo atómico" que
+  `app/core/stop_request.py`, reportado OK contra el Contabo real) en vez
+  de `SELECT ... FROM heartbeats`.
+- **`alert_incidents` (deduplicación/cooldown/recordatorios) vive ahora en
+  `WATCHDOG_ALERTS_DATABASE_PATH`**, una base SQLite privada tocada
+  exclusivamente por el proceso watchdog — nunca compartida con el
+  worker ni con Wine. La lógica de `AlertManager`/`AlertRepository`
+  (cooldown, severidad, recordatorios, envío a Telegram) no cambió en
+  absoluto, solo la ruta del archivo.
+- **El resumen diario** (`app/monitoring/daily_summary.py`, dentro del
+  worker) ya no abre una conexión a la base privada del watchdog para
+  contar incidentes críticos — leería el mismo riesgo de VFS cruzado,
+  invertido. En su lugar, el watchdog publica un contador pequeño en
+  `WATCHDOG_DAILY_INCIDENTS_FILE` cada ciclo, y el resumen diario lo lee
+  de ahí (reporta `"N/D"` si el archivo falta o es de una fecha distinta
+  a la del informe — nunca un `0` fabricado).
+- **La tabla `alert_incidents` de `signals.db`** (creada por
+  `app/repositories/migrations.py`) se deja intacta y huérfana a
+  propósito, en vez de alterar el esquema compartido — no se requiere
+  para este aislamiento y tocarlo sería un cambio de esquema de
+  producción innecesario.
+
+Variables nuevas (ver `.env.example`): `WATCHDOG_HEARTBEAT_FILE`,
+`WATCHDOG_ALERTS_DATABASE_PATH`, `WATCHDOG_DAILY_INCIDENTS_FILE`. Deben
+resolver a la **misma** ruta para el worker y para el watchdog (mismo
+`EnvironmentFile=`/`.env`) — si cada unidad usara un valor distinto, el
+watchdog nunca vería un heartbeat fresco aunque el worker esté sano.
 
 ## Checklist de validación contra el VPS real de Contabo
 
