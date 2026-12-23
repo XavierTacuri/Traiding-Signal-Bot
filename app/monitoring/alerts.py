@@ -8,6 +8,21 @@ the watchdog (app/monitoring/watchdog.py) is a separate OS process with no
 event loop of its own (section 7), so there is no async gateway to share
 and no cross-thread connection-sharing risk to guard against here — this
 connection is only ever touched from the watchdog's own single thread.
+
+Fase 8 (aislamiento SQLite del watchdog): this file now creates its own
+``alert_incidents`` table on open (same DDL app/repositories/migrations.py
+already defines, duplicated deliberately rather than imported — that
+module's versioning/``user_version`` machinery is scoped to the worker's
+full schema on ``signals.db``, not appropriate to reuse partially here).
+``AlertRepository`` is meant to point at its own private database file
+(``settings.WATCHDOG_ALERTS_DATABASE_PATH``), touched exclusively by the
+watchdog process — never again shared with the Wine-hosted worker, which
+is the cross-VFS WAL/SHM locking risk the PR #12 compatibility audit left
+unresolved. No ``PRAGMA journal_mode = WAL`` here on purpose: this file
+only ever has one connection, for one process, for its whole lifetime —
+there is no concurrent reader/writer to serve, so the plain default
+journal mode is simpler and avoids leaving ``-wal``/``-shm`` sidecar files
+behind for no benefit.
 """
 
 from __future__ import annotations
@@ -18,6 +33,22 @@ from pathlib import Path
 from typing import Any
 
 from app.monitoring.models import AlertIncident, AlertSeverity
+
+_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS alert_incidents (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        incident_key TEXT NOT NULL UNIQUE,
+        component TEXT NOT NULL,
+        severity TEXT NOT NULL,
+        first_detected_at_utc TEXT NOT NULL,
+        last_notified_at_utc TEXT,
+        notification_count INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'OPEN',
+        resolved_at_utc TEXT,
+        last_message TEXT
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_alert_incidents_status ON alert_incidents(status)",
+)
 
 
 def _iso(value: datetime) -> str:
@@ -40,9 +71,12 @@ def _row_to_incident(row: sqlite3.Row) -> AlertIncident:
 
 class AlertRepository:
     def __init__(self, path: str | Path) -> None:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(path), timeout=5.0, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA busy_timeout = 5000")
+        for statement in _SCHEMA:
+            self._conn.execute(statement)
 
     def close(self) -> None:
         self._conn.close()

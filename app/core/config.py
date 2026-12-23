@@ -230,6 +230,30 @@ class Settings(BaseSettings):
     # apagado ordenado.
     STOP_REQUEST_POLL_SECONDS: PositiveFloat = 2.0
 
+    # ==============================
+    # Aislamiento SQLite del watchdog (Fase 8, PR de aislamiento)
+    # ==============================
+    # El watchdog (Linux nativo) ya no abre ninguna conexión SQLite contra
+    # DATABASE_PATH (signals.db), que el worker escribe bajo Wine — esa
+    # combinación de VFS (Wine <-> Linux nativo) sobre un mismo archivo WAL
+    # quedó sin poder probarse (auditoría de PR #12) y es el riesgo que
+    # este aislamiento elimina por diseño. app/monitoring/heartbeat_service.py
+    # publica aquí, atómicamente (app/core/atomic_file.py), el mismo
+    # contenido que hoy también escribe en la fila ``heartbeats`` de
+    # signals.db (esa escritura SQLite no desaparece: sigue sirviendo a
+    # ops/diagnostics.py y al resumen diario dentro del propio worker).
+    WATCHDOG_HEARTBEAT_FILE: str = "ops_state/watchdog_heartbeat.json"
+    # Base SQLite privada del watchdog para ``alert_incidents`` (deduplicación,
+    # cooldown, recordatorios) — tocada exclusivamente por el proceso
+    # watchdog, nunca compartida con el worker ni con Wine.
+    WATCHDOG_ALERTS_DATABASE_PATH: str = "ops_state/watchdog_alerts.db"
+    # El watchdog publica aquí, cada ciclo, cuántos incidentes CRITICAL
+    # siguen abiertos hoy — app/monitoring/daily_summary.py (dentro del
+    # worker) lee este archivo en vez de abrir una conexión a
+    # WATCHDOG_ALERTS_DATABASE_PATH, que sería el mismo riesgo de VFS
+    # cruzado invertido.
+    WATCHDOG_DAILY_INCIDENTS_FILE: str = "ops_state/watchdog_daily_incidents.json"
+
     @field_validator("FOREX_PAIRS")
     @classmethod
     def validate_forex_pairs(cls, pairs: list[str]) -> list[str]:

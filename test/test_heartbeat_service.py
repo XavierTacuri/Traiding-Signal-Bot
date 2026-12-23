@@ -167,6 +167,48 @@ async def test_daily_stats_count_a_reconnection_on_recovery_transition(tmp_path)
 
 
 @pytest.mark.asyncio
+async def test_tick_publishes_a_heartbeat_file_matching_the_snapshot(tmp_path):
+    """Fase 8 (aislamiento SQLite del watchdog): the JSON file must carry
+    exactly the fields app/monitoring/watchdog.py's evaluate() consumes,
+    derived from the very same snapshot just upserted into SQLite — the
+    two can never disagree with each other."""
+    import json
+
+    database = Database(tmp_path / "s.db")
+    state = _state()
+    now = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    state.cycle_started(now)
+    heartbeat_file = tmp_path / "ops_state" / "heartbeat.json"
+    service = HeartbeatService(
+        database, state, connection=_FakeConnection(state=ConnectionState.RECONNECTING, consecutive_failures=3),
+        outbox_repository=_FakeOutbox(pending=0, failed=4), heartbeat_file=heartbeat_file,
+        clock=lambda: now,
+    )
+
+    await service.tick()
+
+    data = json.loads(heartbeat_file.read_text(encoding="utf-8"))
+    assert data == {
+        "recorded_at_utc": now.isoformat(), "status": "STARTING",
+        "last_cycle_started_at_utc": now.isoformat(), "last_cycle_finished_at_utc": None,
+        "mt5_connection_state": "RECONNECTING", "mt5_consecutive_failures": 3,
+        "sqlite_ok": True, "outbox_failed_count": 4,
+    }
+
+
+@pytest.mark.asyncio
+async def test_tick_without_heartbeat_file_configured_publishes_nothing(tmp_path):
+    """Backward compatible: omitting heartbeat_file= (every pre-Fase-8
+    caller) must never create any new file as a side effect."""
+    database = Database(tmp_path / "s.db")
+    service = HeartbeatService(database, _state(), clock=lambda: datetime(2026, 1, 1, tzinfo=UTC))
+
+    await service.tick()
+
+    assert list(tmp_path.glob("**/*.json")) == []
+
+
+@pytest.mark.asyncio
 async def test_tick_invokes_the_optional_daily_summary_check(tmp_path):
     database = Database(tmp_path / "s.db")
     calls = []

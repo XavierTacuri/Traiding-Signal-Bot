@@ -335,7 +335,6 @@ async def test_run_writes_a_final_heartbeat_while_status_is_stopping_via_file(mo
 
     fake_connection = FakeConnection()
     fake_database = FakeDatabase()
-    fake_database.path = tmp_path / "signals.db"  # DailySummaryService reads database.path
     monkeypatch.setattr(main_module, "get_default_connection", lambda: fake_connection)
     monkeypatch.setattr(main_module, "get_default_database", lambda: fake_database)
 

@@ -6,11 +6,19 @@ Run as its own OS process, separate from the worker:
 
 It never imports MetaTrader5 or app.services.mt5_connection, never opens a
 connection to the broker, and never shares an event loop, thread or SQLite
-connection object with the worker — it only reads the ``heartbeats`` row the
-worker already wrote (section 9: "no realizar consultas adicionales a MT5
-desde el watchdog externo" / "no crear dos procesos que intenten controlar
-simultáneamente la misma sesión MT5"). This is what lets it be started,
-tested and reasoned about without MT5 or a live worker at all.
+connection object with the worker (section 9: "no realizar consultas
+adicionales a MT5 desde el watchdog externo" / "no crear dos procesos que
+intenten controlar simultáneamente la misma sesión MT5"). This is what lets
+it be started, tested and reasoned about without MT5 or a live worker at all.
+
+Fase 8 (aislamiento SQLite del watchdog): it no longer opens any SQLite
+connection against ``signals.db`` either. It reads the small JSON snapshot
+app/monitoring/heartbeat_service.py publishes atomically
+(``settings.WATCHDOG_HEARTBEAT_FILE``), and keeps its own alert-dedup
+bookkeeping in a private SQLite file (``settings.WATCHDOG_ALERTS_DATABASE_
+PATH``) touched by no other process — removing, by construction, the
+cross-VFS WAL/SHM locking risk between a Wine-hosted writer and a native
+Linux reader that PR #12's compatibility audit left unresolved.
 
 ``evaluate()`` is the pure decision core (no I/O, no sleep) so tests can
 drive every scenario in section 18 directly; ``main()`` is the thin loop
@@ -24,13 +32,13 @@ import argparse
 import logging
 import os
 import socket
-import sqlite3
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from app.core.atomic_file import read_json_atomic, write_json_atomic
 from app.core.config import Settings, settings
 from app.core.logger import add_rotating_file_handler
 from app.monitoring.alerts import AlertManager, AlertRepository
@@ -90,39 +98,36 @@ class HeartbeatRow:
 
 
 def read_heartbeat(path: str | Path) -> HeartbeatRow | None:
-    """Read-only: opens its own connection, issues a single SELECT, closes.
-    Returns None if the database/table/row does not exist yet — a worker
-    that has never started is reported the same way as "no data available",
-    which app/monitoring/watchdog.py's startup grace period already handles."""
-    try:
-        # as_uri() yields a correct file:// URI on both Windows ("D:\..." ->
-        # "file:///D:/...") and POSIX; building one by hand from a bare
-        # Windows path would mangle the drive letter and backslashes.
-        uri = f"{Path(path).resolve().as_uri()}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
-    except sqlite3.OperationalError:
-        return None  # file does not exist yet
-    conn.row_factory = sqlite3.Row
-    try:
-        row = conn.execute("SELECT * FROM heartbeats WHERE id = 1").fetchone()
-    except sqlite3.OperationalError:
-        return None  # table not migrated yet
-    finally:
-        conn.close()
-    if row is None:
+    """Reads the small JSON snapshot app/monitoring/heartbeat_service.py
+    publishes atomically (Fase 8: replaces the earlier SQLite-backed
+    ``SELECT ... FROM heartbeats``, removing the watchdog's only remaining
+    connection to the file the Wine-hosted worker writes). Returns ``None``
+    for a missing file, invalid JSON, or any shape that doesn't parse
+    cleanly — every caller already treats that the same as "no heartbeat
+    yet", which app/monitoring/watchdog.py's startup grace period already
+    handles; this never raises for a worker that simply hasn't started, or
+    hasn't completed its first tick, yet.
+    """
+    data = read_json_atomic(path)
+    if data is None:
         return None
 
-    def parse(value: str | None) -> datetime | None:
-        return datetime.fromisoformat(value) if value is not None else None
+    def parse(value: object) -> datetime | None:
+        return datetime.fromisoformat(value) if isinstance(value, str) else None
 
-    return HeartbeatRow(
-        recorded_at_utc=parse(row["recorded_at_utc"]), status=row["status"],
-        last_cycle_started_at_utc=parse(row["last_cycle_started_at_utc"]),
-        last_cycle_finished_at_utc=parse(row["last_cycle_finished_at_utc"]),
-        mt5_connection_state=row["mt5_connection_state"],
-        mt5_consecutive_failures=row["mt5_consecutive_failures"],
-        sqlite_ok=bool(row["sqlite_ok"]), outbox_failed_count=row["outbox_failed_count"],
-    )
+    try:
+        return HeartbeatRow(
+            recorded_at_utc=datetime.fromisoformat(data["recorded_at_utc"]), status=data["status"],
+            last_cycle_started_at_utc=parse(data.get("last_cycle_started_at_utc")),
+            last_cycle_finished_at_utc=parse(data.get("last_cycle_finished_at_utc")),
+            mt5_connection_state=data.get("mt5_connection_state"),
+            mt5_consecutive_failures=int(data.get("mt5_consecutive_failures", 0)),
+            sqlite_ok=bool(data.get("sqlite_ok", True)),
+            outbox_failed_count=int(data.get("outbox_failed_count", 0)),
+        )
+    except (KeyError, TypeError, ValueError):
+        logger.warning("watchdog | %s tiene una forma inesperada; se trata como ausente", path)
+        return None
 
 
 Judgment = tuple[str, AlertSeverity, str] | None
@@ -245,13 +250,27 @@ def apply_judgments(judgments: dict[str, Judgment], alert_manager: AlertManager)
 
 
 def run_check_cycle(
-    database_path: str | Path, alert_manager: AlertManager, watchdog_started_at: datetime,
+    heartbeat_path: str | Path, alert_manager: AlertManager, watchdog_started_at: datetime,
     config: Settings, clock: Any = lambda: datetime.now(UTC),
 ) -> dict[str, Judgment]:
-    heartbeat = read_heartbeat(database_path)
+    heartbeat = read_heartbeat(heartbeat_path)
     judgments = evaluate(heartbeat, clock(), watchdog_started_at, config)
     apply_judgments(judgments, alert_manager)
     return judgments
+
+
+def write_daily_incident_count(
+    repository: AlertRepository, path: str | Path, clock: Any = lambda: datetime.now(UTC),
+) -> None:
+    """Fase 8 (aislamiento SQLite del watchdog): republishes today's count
+    of still-open CRITICAL incidents to a plain file so
+    app/monitoring/daily_summary.py (inside the worker, under Wine) never
+    needs to open its own connection to this watchdog's private
+    ``alert_incidents`` database — that would be the same cross-VFS risk
+    this isolation removes, just inverted (writer and reader swapped)."""
+    today = clock().date()
+    count = repository.count_open_critical_today(today.isoformat())
+    write_json_atomic(path, {"date_utc": today.isoformat(), "critical_incidents": count})
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -272,10 +291,10 @@ def main(argv: list[str] | None = None) -> int:
         logger.addHandler(stream_handler)
 
     started_at = datetime.now(UTC)
-    repository = AlertRepository(settings.DATABASE_PATH)
+    repository = AlertRepository(settings.WATCHDOG_ALERTS_DATABASE_PATH)
     sender = lambda text: send_alert(settings.TELEGRAM_BOT_TOKEN, settings.TELEGRAM_CHAT_ID, text)
     alert_manager = AlertManager(repository, sender, settings)
-    logger.info("watchdog | iniciado (verificando %s)", settings.DATABASE_PATH)
+    logger.info("watchdog | iniciado (verificando %s)", settings.WATCHDOG_HEARTBEAT_FILE)
     _notify_systemd("READY=1")
     try:
         while True:
@@ -286,11 +305,19 @@ def main(argv: list[str] | None = None) -> int:
             # itself down — it would then need a second watchdog to notice.
             try:
                 judgments = run_check_cycle(
-                    settings.DATABASE_PATH, alert_manager, started_at, settings,
+                    settings.WATCHDOG_HEARTBEAT_FILE, alert_manager, started_at, settings,
                 )
             except Exception:
                 logger.exception("watchdog | fallo inesperado en el ciclo de verificación")
                 judgments = {}
+            # Independent try/except: a failure publishing the daily-incident
+            # counter must never clobber ``judgments`` (already applied above
+            # via apply_judgments regardless of what happens next) nor be
+            # reported as a failure of the check cycle itself.
+            try:
+                write_daily_incident_count(repository, settings.WATCHDOG_DAILY_INCIDENTS_FILE)
+            except Exception:
+                logger.exception("watchdog | fallo publicando el contador de incidentes diarios")
             problems = {key: verdict for key, verdict in judgments.items() if verdict is not None}
             if problems:
                 logger.warning("watchdog | condiciones activas: %s", ", ".join(problems))

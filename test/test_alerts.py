@@ -41,6 +41,39 @@ class _Sender:
         return self.succeed
 
 
+# --- Fase 8 (aislamiento SQLite del watchdog): AlertRepository ya no
+# depende de app/repositories/migrations.py en absoluto — crea su propio
+# esquema al abrir, contra un archivo privado nunca compartido con el
+# worker/Wine. -------------------------------------------------------------
+
+def test_alert_repository_bootstraps_its_own_schema_with_no_prior_migrations(tmp_path):
+    """No sqlite3.connect()/apply_migrations() before this — if
+    AlertRepository still silently depended on the worker's shared schema,
+    this would raise sqlite3.OperationalError: no such table."""
+    path = tmp_path / "watchdog_alerts.db"
+    assert not path.exists()
+
+    repo = AlertRepository(path)
+    try:
+        assert repo.get_open("heartbeat") is None  # table exists, query works, nothing open yet
+        incident = repo.open_incident(
+            "heartbeat", "worker", AlertSeverity.CRITICAL,
+            datetime(2026, 1, 1, tzinfo=UTC), "worker down",
+        )
+        assert incident.status == "OPEN"
+    finally:
+        repo.close()
+
+    assert path.is_file()  # the file itself was created, not just an in-memory schema
+
+
+def test_alert_repository_creates_missing_parent_directories(tmp_path):
+    path = tmp_path / "ops_state" / "watchdog_alerts.db"
+    repo = AlertRepository(path)
+    repo.close()
+    assert path.is_file()
+
+
 def test_a_new_condition_sends_exactly_one_notification(repo):
     sender = _Sender()
     now = datetime(2026, 1, 1, tzinfo=UTC)
