@@ -37,6 +37,15 @@ from app.services.state_service import (
     InMemorySignalKeyRepository,
 )
 from app.services.strategy_service import StrategyService
+from backtesting.costs import (
+    NO_COSTS,
+    CostModel,
+    SwapRates,
+    TradeCosts,
+    commission_price,
+    load_swap_file,
+    swap_nights,
+)
 
 LOGGER = logging.getLogger("forex_backtest")
 REQUIRED_COLUMNS = {"time", "open", "high", "low", "close"}
@@ -50,6 +59,7 @@ class HistoricalData:
     higher: pd.DataFrame
     point: Decimal
     digits: int
+    swap: SwapRates = field(default_factory=SwapRates)
 
 
 @dataclass(slots=True)
@@ -75,6 +85,7 @@ class PlannedTrade:
     exit_price: float | None
     exit_reason: str
     result_r: float | None
+    costs: TradeCosts = field(default_factory=TradeCosts)
 
 
 @dataclass(slots=True)
@@ -108,6 +119,12 @@ class BacktestTrade:
     balance_after: float
     spread_points: float
     spread_price: float
+    # result_r y pnl son netos: gross_r menos los cuatro costes siguientes.
+    gross_r: float | None = None
+    spread_cost_r: float = 0.0
+    commission_r: float = 0.0
+    slippage_r: float = 0.0
+    swap_r: float = 0.0
 
 
 @dataclass(slots=True)
@@ -153,6 +170,7 @@ class BacktestReport:
             "expectancy_r": sum(results) / len(results) if results else 0.0,
             "total_r": sum(results),
             "average_r": sum(results) / len(results) if results else 0.0,
+            "costs": aggregate_costs(closed),
             "max_drawdown_percent": calculate_max_drawdown_percent(self.trades, self.initial_balance),
             "initial_balance": self.initial_balance,
             "final_balance": self.final_balance,
@@ -186,7 +204,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--initial-balance", type=float, default=10_000.0)
     parser.add_argument("--risk-per-trade", type=float, default=1.0,
                         help="Porcentaje del balance arriesgado por operación (default: 1.0).")
-    parser.add_argument("--spread-points", type=float)
+    parser.add_argument("--spread-points", type=float,
+                        help="Spread de respaldo en puntos para velas sin spread histórico.")
+    parser.add_argument("--spread-multiplier", type=float, default=1.0,
+                        help="Multiplica el spread que se paga, sin alterar el filtro de admisión.")
+    parser.add_argument("--commission-per-lot", type=float,
+                        help="Comisión en USD por lote, ida y vuelta (default: 0, con aviso).")
+    parser.add_argument("--slippage-points", type=float, default=0.0,
+                        help="Puntos adversos en la entrada y en el stop (default: 0).")
+    parser.add_argument("--swap-file", type=Path,
+                        help='JSON con puntos por noche: {"EURUSD": {"long": -7.2, "short": 2.1}}.')
+    parser.add_argument("--no-costs", action="store_true",
+                        help="Resultado bruto, sin ningún coste (comportamiento anterior).")
     parser.add_argument("--output-directory", type=Path, default=Path("backtesting/results"))
     parser.add_argument("--export-csv", action="store_true")
     parser.add_argument("--export-json", action="store_true")
@@ -216,6 +245,13 @@ def validate_arguments(args: argparse.Namespace, parser: argparse.ArgumentParser
         fail("--risk-per-trade debe estar entre 0 y 100")
     if args.spread_points is not None and args.spread_points < 0:
         fail("--spread-points no puede ser negativo")
+    for option in ("spread_multiplier", "commission_per_lot", "slippage_points"):
+        value = getattr(args, option)
+        if value is not None and not (math.isfinite(value) and value >= 0):
+            fail(f"--{option.replace('_', '-')} debe ser un número finito no negativo")
+    if args.no_costs and (args.commission_per_lot or args.slippage_points or args.swap_file
+                          or args.spread_multiplier != 1):
+        fail("--no-costs no se puede combinar con otras opciones de coste")
     if args.lower_timeframe != "M15" or args.higher_timeframe != "H1":
         fail("La estrategia actual requiere --lower-timeframe M15 y --higher-timeframe H1")
 
@@ -270,6 +306,20 @@ def load_csv_data(
     return loaded
 
 
+def mt5_swap_rates(info: Any, broker_symbol: str) -> SwapRates:
+    """Swap vigente del símbolo; MT5 no ofrece su histórico."""
+    mode = getattr(info, "swap_mode", 0)
+    if mode == 0:  # SYMBOL_SWAP_MODE_DISABLED
+        return SwapRates()
+    if mode != 1:  # SYMBOL_SWAP_MODE_POINTS
+        LOGGER.warning("%s: swap_mode %s no soportado; se asume swap 0 (use --swap-file)",
+                       broker_symbol, mode)
+        return SwapRates()
+    # MT5 numera los días desde el domingo; Python, desde el lunes.
+    triple_weekday = (int(getattr(info, "swap_rollover3days", 3)) - 1) % 7
+    return SwapRates(float(info.swap_long), float(info.swap_short), triple_weekday)
+
+
 def load_mt5_data(
     pairs: Sequence[str], start: datetime, end: datetime, lower_timeframe: str,
     higher_timeframe: str, mt5_module: Any = mt5,
@@ -293,7 +343,7 @@ def load_mt5_data(
             lower = market.get_historical_bars(pair, lower_timeframe, warmup_start, end)
             higher = market.get_historical_bars(pair, higher_timeframe, warmup_start, end)
             loaded[pair] = HistoricalData(pair, broker_symbol, lower, higher,
-                Decimal(str(info.point)), int(info.digits))
+                Decimal(str(info.point)), int(info.digits), mt5_swap_rates(info, broker_symbol))
         return loaded
     finally:
         mt5_module.shutdown()
@@ -309,19 +359,23 @@ def validate_history(data: HistoricalData, start: datetime) -> None:
         raise ValueError(f"{data.pair}: no hay suficientes velas M15")
 
 
+def bar_spread_points(
+    historical: Any, fixed_spread_points: float | None, default_spread_points: float,
+) -> tuple[float, bool]:
+    """Spread de una vela: histórico, luego fijo, luego el predeterminado."""
+    if historical is not None and pd.notna(historical) and float(historical) > 0:
+        return float(historical), False
+    if fixed_spread_points is not None:
+        return fixed_spread_points, False
+    return default_spread_points, True
+
+
 def historical_snapshot(
     data: HistoricalData, row: pd.Series, fixed_spread_points: float | None,
     default_spread_points: float,
 ) -> tuple[SymbolSnapshot, float, float, bool]:
-    historical = row.get("spread")
-    used_fallback = False
-    if historical is not None and pd.notna(historical) and float(historical) > 0:
-        spread_points = float(historical)
-    elif fixed_spread_points is not None:
-        spread_points = fixed_spread_points
-    else:
-        spread_points = default_spread_points
-        used_fallback = True
+    spread_points, used_fallback = bar_spread_points(
+        row.get("spread"), fixed_spread_points, default_spread_points)
     spread_price = float(data.point) * spread_points
     bid = Decimal(str(row["close"]))
     snapshot = SymbolSnapshot(data.pair, data.broker_symbol, bid,
@@ -364,17 +418,62 @@ def resolve_trade(
     return None, None, None, "OPEN"
 
 
-def plan_trade(candidate: SignalCandidate, end: datetime, conservative: bool = True) -> PlannedTrade:
-    """Resolve market outcome without applying it to the realized account balance."""
-    signal = candidate.signal
-    future = candidate.data.lower.iloc[candidate.lower_index + 1:].copy()
+def plan_trade(
+    candidate: SignalCandidate, end: datetime, conservative: bool = True, *,
+    costs: CostModel = NO_COSTS, fixed_spread_points: float | None = None,
+    default_spread_points: float = 0.0,
+) -> PlannedTrade:
+    """Resolve market outcome, net of costs, without applying it to the balance."""
+    signal, data = candidate.signal, candidate.data
+    direction = signal.signal_type
+    future = data.lower.iloc[candidate.lower_index + 1:].copy()
     future = future[future["time"] + TIMEFRAME_DELTAS["M15"] <= end]
     entry, stop, target = float(signal.entry), float(signal.stop_loss), float(signal.take_profit)
-    result_r, exit_time, exit_price, exit_reason = resolve_trade(
-        signal.signal_type, entry, stop, target, future, conservative
-    )
     entry_time = signal.bar_time + TIMEFRAME_DELTAS["M15"]
-    return PlannedTrade(candidate, entry_time, exit_time, exit_price, exit_reason, result_r)
+    if not costs.enabled:
+        result_r, exit_time, exit_price, exit_reason = resolve_trade(
+            direction, entry, stop, target, future, conservative)
+        return PlannedTrade(candidate, entry_time, exit_time, exit_price, exit_reason, result_r)
+
+    point = float(data.point)
+    exit_spreads = pd.Series(0.0, index=future.index)
+    if direction == "SELL":
+        # Una venta se cierra al ask: se desplazan las velas bid con el spread
+        # de cada una, y SL/TP se evalúan sobre el precio al que se ejecutarían.
+        historical = future["spread"] if "spread" in future else pd.Series(math.nan, index=future.index)
+        fallback = default_spread_points if fixed_spread_points is None else fixed_spread_points
+        exit_spreads = historical.where(historical > 0, fallback) * point * costs.spread_multiplier
+        for column in ("open", "high", "low"):
+            future[column] = future[column] + exit_spreads
+    level_r, exit_time, level, exit_reason = resolve_trade(
+        direction, entry, stop, target, future, conservative)
+    if level_r is None or exit_time is None or level is None:
+        return PlannedTrade(candidate, entry_time, None, None, exit_reason, None)
+
+    risk, sign = abs(entry - stop), 1 if direction == "BUY" else -1
+    exit_bar = future["time"] == exit_time - TIMEFRAME_DELTAS["M15"]
+    slippage = costs.slippage_points * point
+    exit_slippage = 0.0
+    if level == stop:
+        # Si la vela abre más allá del stop (hueco), se ejecuta en la apertura.
+        gap = max(0.0, sign * (stop - float(future.loc[exit_bar, "open"].iloc[0])))
+        exit_slippage = gap + slippage
+    spread = (candidate.spread_price * costs.spread_multiplier if direction == "BUY"
+              else float(exit_spreads[exit_bar].iloc[0]))
+    swap = costs.swaps.get(data.pair, data.swap)
+    swap_points = swap.long_points if direction == "BUY" else swap.short_points
+    nights = swap_nights(entry_time, exit_time, swap.triple_weekday)
+    trade_costs = TradeCosts(
+        spread_r=spread / risk,
+        commission_r=commission_price(data.pair, entry, costs.commission_per_lot) / risk,
+        slippage_r=(slippage + exit_slippage) / risk,
+        swap_r=-swap_points * point * nights / risk,
+    )
+    # level_r ya incluye el spread en ventas (nivel ask) pero no en compras
+    # (entrada al cierre bid), de ahí la diferencia al calcular el neto.
+    gross_r = level_r + (trade_costs.spread_r if direction == "SELL" else 0.0)
+    return PlannedTrade(candidate, entry_time, exit_time, level - sign * exit_slippage, exit_reason,
+                        round(gross_r - trade_costs.total_r, 10), trade_costs)
 
 
 def simulate_trade_events(
@@ -447,7 +546,10 @@ def simulate_trade_events(
                 entry, stop, target, plan.exit_price, plan.exit_reason, signal.score or 0,
                 signal.confidence or 0, float(signal.risk_reward_ratio or 0), plan.result_r,
                 risk_amount, pnl, realized_balance, realized_balance, candidate.spread_points,
-                candidate.spread_price)
+                candidate.spread_price,
+                None if plan.result_r is None else plan.result_r + plan.costs.total_r,
+                plan.costs.spread_r, plan.costs.commission_r, plan.costs.slippage_r,
+                plan.costs.swap_r)
             report.trades.append(trade)
             open_positions[pair] = trade, plan
             if exposure is not None:
@@ -463,13 +565,15 @@ def simulate_trade_events(
 class BacktestEngine:
     def __init__(self, config: Settings = settings, *, risk_per_trade: float = 1.0,
                  fixed_spread_points: float | None = None, conservative: bool = True,
-                 correlation_enabled: bool = True, verbose: bool = False) -> None:
+                 correlation_enabled: bool = True, verbose: bool = False,
+                 costs: CostModel | None = None) -> None:
         self.config = config
         self.risk_per_trade = risk_per_trade
         self.fixed_spread_points = fixed_spread_points
         self.conservative = conservative
         self.correlation_enabled = correlation_enabled
         self.verbose = verbose
+        self.costs = costs or CostModel()
         self.indicators = IndicatorService(config)
         self.correlation = CorrelationService()
 
@@ -533,10 +637,24 @@ class BacktestEngine:
                 spread_points, spread_price))
             accepted_candidates.extend(batch)
 
-        plans = [plan_trade(candidate, end, self.conservative) for candidate in accepted_candidates]
+        plans = [plan_trade(candidate, end, self.conservative, costs=self.costs,
+                            fixed_spread_points=self.fixed_spread_points,
+                            default_spread_points=self.config.BACKTEST_DEFAULT_SPREAD_POINTS)
+                 for candidate in accepted_candidates]
         simulate_trade_events(plans, report, self.risk_per_trade, self.correlation,
                               self.config.MAX_CORRELATED_SIGNALS, self.correlation_enabled)
         return report
+
+
+def aggregate_costs(closed: Sequence[BacktestTrade]) -> dict[str, float]:
+    """Totales en R de las operaciones cerradas: bruto - costes = neto."""
+    net = sum(trade.result_r or 0 for trade in closed)
+    parts = {"spread_r": sum(trade.spread_cost_r for trade in closed),
+             "commission_r": sum(trade.commission_r for trade in closed),
+             "slippage_r": sum(trade.slippage_r for trade in closed),
+             "swap_r": sum(trade.swap_r for trade in closed)}
+    total = sum(parts.values())
+    return {"gross_total_r": net + total, **parts, "total_cost_r": total, "net_total_r": net}
 
 
 def aggregate_trades(trades: Sequence[BacktestTrade], attribute: str) -> dict[str, dict[str, float]]:
@@ -614,6 +732,10 @@ def print_report(report: BacktestReport) -> None:
         ("Win rate", f"{metrics['win_rate']:.2%}"),
         ("Profit factor", "N/D" if metrics["profit_factor"] is None else f"{metrics['profit_factor']:.3f}"),
         ("Expectancy / Total / Promedio R", f"{metrics['expectancy_r']:.3f} / {metrics['total_r']:.3f} / {metrics['average_r']:.3f}"),
+        ("R bruto / costes / neto", "{gross_total_r:.3f} / {total_cost_r:.3f} / {net_total_r:.3f}".format(
+            **metrics["costs"])),
+        ("Coste en R: spread / comisión / slippage / swap",
+         "{spread_r:.3f} / {commission_r:.3f} / {slippage_r:.3f} / {swap_r:.3f}".format(**metrics["costs"])),
         ("Drawdown máximo", f"{metrics['max_drawdown_percent']:.2f}%"),
         ("Balance inicial / final", f"{metrics['initial_balance']:.2f} / {metrics['final_balance']:.2f}"),
     )
@@ -636,13 +758,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     runtime_config = settings.model_copy(update={"LOWER_TIMEFRAME": args.lower_timeframe,
                                                  "HIGHER_TIMEFRAME": args.higher_timeframe})
     try:
+        costs = NO_COSTS if args.no_costs else CostModel(
+            spread_multiplier=args.spread_multiplier,
+            commission_per_lot=args.commission_per_lot or 0.0,
+            slippage_points=args.slippage_points,
+            swaps=load_swap_file(args.swap_file) if args.swap_file else {})
+        if costs.enabled and args.commission_per_lot is None:
+            LOGGER.warning("Comisión no indicada; se asume 0 (use --commission-per-lot)")
+        if costs.enabled and args.source == "csv" and (missing := set(args.pairs) - set(costs.swaps)):
+            LOGGER.warning("Sin swap para %s; se asume 0 (use --swap-file)", ", ".join(sorted(missing)))
         datasets = (load_mt5_data(args.pairs, start, end, args.lower_timeframe, args.higher_timeframe)
                     if args.source == "mt5" else
                     load_csv_data(args.pairs, args.csv_directory, args.lower_timeframe,
                                   args.higher_timeframe, end))
         engine = BacktestEngine(runtime_config, risk_per_trade=args.risk_per_trade,
             fixed_spread_points=args.spread_points, conservative=args.conservative,
-            correlation_enabled=not args.disable_correlation, verbose=args.verbose)
+            correlation_enabled=not args.disable_correlation, verbose=args.verbose, costs=costs)
         report = engine.run(datasets, start, end, args.initial_balance)
         print_report(report)
         export_results(report, args.output_directory, args.export_csv, args.export_json)

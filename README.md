@@ -191,9 +191,34 @@ Las velas se procesan por su hora de cierre. Una M15 solo puede consultar una H1
 
 La cartera se simula mediante eventos cronológicos. Si coinciden en el mismo instante, las salidas se procesan antes que las entradas; el PnL se incorpora al balance realizado únicamente al salir y el riesgo de una entrada se calcula sobre ese balance realizado. Se permite como máximo una posición abierta por par. El límite de correlación USD y el riesgo agregado consideran solo posiciones que siguen abiertas en el evento de entrada.
 
-Si SL y TP aparecen dentro de la misma M15 no se conoce el orden intrabar sin datos menores; por defecto se registra SL (-1R). El spread histórico se interpreta en puntos. Si falta, se usa `--spread-points`; en su ausencia se emite una advertencia y se aplica `BACKTEST_DEFAULT_SPREAD_POINTS=20` como aproximación conservadora configurable.
+Si SL y TP aparecen dentro de la misma M15 no se conoce el orden intrabar sin datos menores; por defecto se registra SL (-1R antes de costes). El spread histórico se interpreta en puntos. Si falta, se usa `--spread-points`; en su ausencia se emite una advertencia y se aplica `BACKTEST_DEFAULT_SPREAD_POINTS=20` como aproximación conservadora configurable.
 
-Los resultados dependen de la calidad del histórico, spread, slippage omitido y supuestos intrabar. Un backtest favorable no garantiza rendimiento futuro y debe complementarse con pruebas fuera de muestra y cuenta demo.
+### Costes de ejecución
+
+`result_r`, `pnl`, el balance y todas las métricas son **netos**. El desglose (bruto, spread, comisión, slippage y swap, en R) aparece en el resumen, en `summary.json` (`costs`) y en cada fila de `trades.csv`.
+
+| Coste | Cómo se aplica | Origen |
+| --- | --- | --- |
+| Spread | Las velas MT5 son bid. BUY entra al ask; SELL sale al ask, por lo que su SL y TP se evalúan con high/low + spread de cada vela. | Histórico; si falta, `--spread-points`; si no, `BACKTEST_DEFAULT_SPREAD_POINTS` |
+| Comisión | USD por lote, ida y vuelta, convertidos a la divisa cotizada. | `--commission-per-lot` (0 con aviso si no se indica) |
+| Slippage | Puntos adversos en la entrada y en el stop, no en el TP. Si la vela abre más allá del stop, se ejecuta en la apertura. | `--slippage-points` (default 0) |
+| Swap | Puntos por noche cruzada a medianoche del servidor, con noche triple. | MT5 (tasa vigente, no histórica) o `--swap-file` |
+
+```powershell
+python -m backtesting.backtesting `
+  --source mt5 `
+  --pairs EURUSD USDJPY `
+  --start 2025-01-01 `
+  --end 2025-12-31 `
+  --commission-per-lot 7 `
+  --slippage-points 2
+```
+
+Los valores del ejemplo son ilustrativos: use los de su cuenta. El archivo de swap es un JSON como `{"EURUSD": {"long": -7.2, "short": 2.1}}`; un valor negativo se paga. `--spread-multiplier 1.5` encarece el spread que se paga sin cambiar qué señales se admiten, y `--no-costs` reproduce el resultado bruto del motor anterior. R sigue siendo la distancia planificada entre entrada y stop, así que una pérdida puede superar 1R.
+
+`backtesting/results/` conserva el baseline original, que es **bruto**: no es comparable con ejecuciones nuevas salvo que use `--no-costs`. Exporte a otro directorio con `--output-directory` para no sobrescribirlo.
+
+Los resultados dependen de la calidad del histórico, de los costes indicados y de los supuestos intrabar. Un backtest favorable no garantiza rendimiento futuro y debe complementarse con pruebas fuera de muestra y cuenta demo.
 
 ## Validación estadística (Fase 6)
 
@@ -212,7 +237,7 @@ Validando esto contra Contabo se encontró un defecto aparte, en código compart
 ## Limitaciones y advertencia
 
 - La correlación básica solo agrupa exposición USD equivalente; no estima correlaciones estadísticas móviles.
-- El backtester aporta el motor y métricas, pero requiere histórico de calidad y modelado realista de spread/slippage.
+- El backtester aporta el motor y métricas, pero requiere histórico de calidad y los costes reales de la cuenta (comisión, slippage, swap).
 - El proyecto es un worker de consola; pese al nombre histórico del repositorio, actualmente no expone endpoints FastAPI.
 - El seguimiento virtual depende de que MT5 entregue velas/cotizaciones; si no lo hace durante mucho tiempo, una señal activa puede quedar sin resolver indefinidamente (igual que un trade "OPEN" en el backtester).
 - SQLite se usa como base de datos local de un solo proceso; no sustituye a un sistema de respaldo ni está pensado para múltiples procesos escribiendo a la vez.
