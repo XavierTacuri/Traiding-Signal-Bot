@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -15,6 +16,7 @@ import pytest
 from app.models.signal_record import NotificationType, SignalRecord, SignalStatus
 from app.repositories.database import Database
 from app.repositories.signal_repository import SQLiteSignalRepository
+from app.services.market_data_service import MarketDataService
 from app.services.signal_tracker_service import SignalTrackerService
 
 
@@ -254,3 +256,78 @@ async def test_isolated_failure_for_one_symbol_does_not_stop_others(tmp_path):
     events = await tracker.evaluate_once()
 
     assert [event.record.symbol for event in events] == ["EURUSD"]
+
+
+class _BrokerClockMT5:
+    """MT5 falso cuyo servidor va 2 h por delante de UTC, como el bróker real:
+    velas, ticks y el rango de ``copy_rates_range`` usan ese mismo reloj."""
+
+    OFFSET = timedelta(hours=2)
+
+    def __init__(self, bars: list[tuple[datetime, float, float]]) -> None:
+        self._bars = bars
+        self.now = bars[0][0]
+
+    def symbol_info(self, name):
+        return SimpleNamespace(name=name, point=0.00001, digits=5)
+
+    def symbol_info_tick(self, _name):
+        return SimpleNamespace(
+            time=int((self.now + self.OFFSET).timestamp()), bid=0.53724, ask=0.53726,
+        )
+
+    def copy_rates_range(self, _symbol, _timeframe, start, end):
+        rows = []
+        for opened, low, high in self._bars:
+            raw = int((opened + self.OFFSET).timestamp())
+            if opened <= self.now and start.timestamp() <= raw <= end.timestamp():
+                rows.append({"time": raw, "open": high, "high": high, "low": low, "close": low})
+        return rows
+
+
+async def _track_against_broker_clock(tmp_path, bars, last_minute):
+    activated_at = datetime(2026, 12, 23, 12, 45, 20, tzinfo=UTC)
+    mt5 = _BrokerClockMT5(bars)
+    mt5.now = activated_at
+    market = MarketDataService(mt5, initialize=False, clock=lambda: mt5.now)
+    repo = await _repo(tmp_path)
+    signal_id = await repo.register(_record(
+        symbol="NZDUSD", entry_price="0.53726", stop_loss="0.53669", take_profit="0.53840",
+        risk_distance="0.00057", created_at_utc=activated_at,
+        expires_at_utc=activated_at + timedelta(hours=1),
+    ))
+    tracker = SignalTrackerService(market, repo, clock=lambda: mt5.now)
+    for minute in range(last_minute + 1):
+        mt5.now = activated_at + timedelta(minutes=minute)
+        await tracker.evaluate_once()
+    record = next(r for r in await repo.get_all() if r.id == signal_id)
+    return record, activated_at
+
+
+@pytest.mark.asyncio
+async def test_candles_before_the_signal_never_close_it(tmp_path):
+    """El precio estuvo bajo el stop ANTES de la señal, nunca después."""
+    first = datetime(2026, 12, 23, 8, 0, tzinfo=UTC)
+    bars = [
+        (first + timedelta(minutes=15 * i),
+         0.53650 if first + timedelta(minutes=15 * i) < datetime(2026, 12, 23, 11, tzinfo=UTC) else 0.53700,
+         0.53740)
+        for i in range(32)
+    ]
+    record, _ = await _track_against_broker_clock(tmp_path, bars, last_minute=60)
+    assert record.status == SignalStatus.ACTIVE
+
+
+@pytest.mark.asyncio
+async def test_stop_touched_after_the_signal_closes_it_on_that_candle(tmp_path):
+    touched = datetime(2026, 12, 23, 13, 30, tzinfo=UTC)
+    first = datetime(2026, 12, 23, 8, 0, tzinfo=UTC)
+    bars = [
+        (first + timedelta(minutes=15 * i),
+         0.53660 if first + timedelta(minutes=15 * i) == touched else 0.53700, 0.53740)
+        for i in range(32)
+    ]
+    record, activated_at = await _track_against_broker_clock(tmp_path, bars, last_minute=62)
+    assert record.status == SignalStatus.STOP_LOSS
+    assert record.closed_at_utc == touched + timedelta(minutes=15)
+    assert record.closed_at_utc > activated_at

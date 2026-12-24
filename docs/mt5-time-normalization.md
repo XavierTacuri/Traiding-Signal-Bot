@@ -338,3 +338,12 @@ los logs y ninguna señal nueva se genera):
   con el mercado cerrado) sigue recomendándose fijar
   `MT5_BROKER_UTC_OFFSET_SECONDS` explícitamente en vez de depender de la
   autodetección.
+
+## Seguimiento: el rango pedido a `copy_rates_range` (2026-12-23)
+
+`get_historical_bars` convertía a UTC las velas recibidas, pero enviaba a MT5
+los límites `start`/`end` en UTC sin desplazarlos al reloj del bróker. Con un
+offset de +7200s, el tracker recibía velas 2 horas (o más) anteriores a las
+pedidas y podía cerrar una señal virtual con precios previos a su entrada.
+Ahora los límites se desplazan con el mismo offset antes de la consulta. Con
+`normalize_broker_time=False` (backtesting) no cambia nada.
