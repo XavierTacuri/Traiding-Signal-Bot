@@ -173,17 +173,23 @@ class MarketDataService:
         if name not in TIMEFRAMES:
             raise ValueError(f"Timeframe no soportado: {timeframe}")
         broker_symbol = self.resolve_symbol(pair)
+        # MT5 compares the requested range against candle times stamped with the
+        # broker's clock, so UTC limits must be shifted to that clock first.
+        # Otherwise the range returned is ``offset`` seconds older than asked.
+        broker_offset = timedelta(0)
+        if self._normalize_broker_time:
+            self._ensure_time_calibrated(broker_symbol)
+            broker_offset = timedelta(seconds=self._broker_clock.offset_seconds)
         rates = self.mt5.copy_rates_range(
             broker_symbol,
             TIMEFRAMES[name],
-            start.astimezone(UTC),
-            end.astimezone(UTC),
+            start.astimezone(UTC) + broker_offset,
+            end.astimezone(UTC) + broker_offset,
         )
         if rates is None or len(rates) == 0:
             raise RuntimeError(f"No se obtuvieron velas históricas para {broker_symbol} {name}")
         frame = pd.DataFrame(rates)
         if self._normalize_broker_time:
-            self._ensure_time_calibrated(broker_symbol)
             frame["time"] = self._to_utc_series(frame["time"])
         else:
             frame["time"] = pd.to_datetime(frame["time"], unit="s", utc=True)
