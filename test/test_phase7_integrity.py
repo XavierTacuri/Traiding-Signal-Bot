@@ -27,7 +27,10 @@ _EXPECTED_SHA256 = {
     # tiempo de ejecución (es el mismo valor por defecto implícito que tenía
     # antes de que esa bandera existiera) — reviewed y deliberado, por eso se
     # actualiza este hash en vez de dejar fallar la prueba.
-    "backtesting/backtesting.py": "3b25007ef79c4d82921d8c015039ff3edf53c66a93f604e0df7d554239c772e2",
+    # Modelo de costes (backtesting/costs.py): el motor pasa a descontar spread,
+    # comisión, slippage y swap de cada operación. Cambio deliberado; con
+    # --no-costs se mantiene el resultado anterior.
+    "backtesting/backtesting.py": "1baac398a65fb4af6b93bec03dcd80c8fafc63406a4cec0a7b65ea16acb8d37d",
     "app/services/strategy_service.py": "11642bd226f6a508280e2dc963f26b05a7247883a6123f287679603188189def",
     "app/services/indicator_service.py": "3ac258ae083cdd09a6054898f9cb9b6b4cadc7444dc7945b63ca893c8c8ae872",
 }

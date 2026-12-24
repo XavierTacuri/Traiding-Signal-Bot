@@ -1,6 +1,6 @@
 """Fase 6: orchestrates (1) a baseline reproduction against the original
 audit configuration and (2) an extended multi-year, 7-pair study — both
-using ONLY the existing, untouched backtesting engine
+using ONLY the existing backtesting engine
 (backtesting.backtesting.BacktestEngine / StrategyService / IndicatorService
 / CorrelationService). No simulation logic is reimplemented here; this
 module only loads data, calls the real engine, and feeds its output
@@ -24,6 +24,7 @@ import argparse
 import json
 import random
 import sys
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -39,6 +40,7 @@ from backtesting.backtesting import (
     load_csv_data,
     utc_period,
 )
+from backtesting.costs import NO_COSTS, CostModel, load_swap_file
 from research.analysis import metrics as metrics_mod
 from research.analysis import score_diagnostics
 from research.analysis.temporal import (
@@ -61,10 +63,11 @@ def run_baseline_reproduction(csv_directory: Path, output_directory: Path) -> di
     """Section 5: same pairs, same period, same (default) configuration as
     the original audit baseline — reproduced from freshly-collected CSV
     data rather than a second live MT5 pull, so the comparison is against
-    a fixed, inspectable input."""
+    a fixed, inspectable input. Costs are disabled because the original
+    baseline was gross: this checks the engine, not profitability."""
     start, end = utc_period(ORIGINAL_BASELINE_START, ORIGINAL_BASELINE_END)
     datasets = load_csv_data(ORIGINAL_BASELINE_PAIRS, csv_directory, "M15", "H1", end)
-    engine = BacktestEngine(settings)  # production defaults, nothing overridden
+    engine = BacktestEngine(settings, costs=NO_COSTS)
     report = engine.run(datasets, start, end, initial_balance=10_000.0)
     result = report.metrics()
     _write_json(output_directory / "baseline_reproduction.json", result)
@@ -72,7 +75,8 @@ def run_baseline_reproduction(csv_directory: Path, output_directory: Path) -> di
 
 
 def run_extended_study(csv_directory: Path, output_directory: Path,
-                        study_start: datetime, study_end: datetime) -> dict:
+                        study_start: datetime, study_end: datetime,
+                        costs: CostModel | None = None) -> dict:
     """Sections 6-14: one real BacktestEngine run over the full extended
     period and all 7 effective pairs; every downstream analysis (IS/OOS,
     walk-forward, per-pair, score diagnostics, correlation) slices this
@@ -81,7 +85,7 @@ def run_extended_study(csv_directory: Path, output_directory: Path,
     """
     start, end = study_start, study_end
     datasets = load_csv_data(list(FOREX_PAIRS), csv_directory, "M15", "H1", end)
-    engine = BacktestEngine(settings)
+    engine = BacktestEngine(settings, costs=costs)
     report = engine.run(datasets, start, end, initial_balance=10_000.0)
     _write_json(output_directory / "extended_study_summary.json", report.metrics())
 
@@ -165,24 +169,24 @@ def run_extended_study(csv_directory: Path, output_directory: Path,
 
 
 def run_sensitivity_study(csv_directory: Path, output_directory: Path,
-                           study_start: datetime, study_end: datetime) -> dict:
-    """Section 11: re-runs the SAME unmodified engine with varied, clearly-
-    labelled cost assumptions (fixed spread in points) — never varying the
-    indicators or strategy rules themselves."""
+                           study_start: datetime, study_end: datetime,
+                           costs: CostModel | None = None) -> dict:
+    """Section 11: re-runs the same engine varying only the spread that trades
+    pay. The admission filter always sees the unscaled spread, so every
+    scenario starts from the same signals and differences come from costs."""
     datasets = load_csv_data(list(FOREX_PAIRS), csv_directory, "M15", "H1", study_end)
+    base = costs or CostModel()
     scenarios = {
-        "base_historical_spread": None,  # use each bar's own historical spread field
-        "moderate_costs_1_5x_default": settings.BACKTEST_DEFAULT_SPREAD_POINTS * 1.5,
-        "adverse_costs_3x_default": settings.BACKTEST_DEFAULT_SPREAD_POINTS * 3.0,
+        "gross_no_costs": NO_COSTS,
+        "base_costs": base,
+        "moderate_spread_1_5x": replace(base, spread_multiplier=base.spread_multiplier * 1.5),
+        "adverse_spread_3x": replace(base, spread_multiplier=base.spread_multiplier * 3.0),
     }
     results = {}
-    for label, fixed_spread in scenarios.items():
-        engine = BacktestEngine(settings, fixed_spread_points=fixed_spread)
+    for label, scenario in scenarios.items():
+        engine = BacktestEngine(settings, costs=scenario)
         report = engine.run(datasets, study_start, study_end, initial_balance=10_000.0)
-        results[label] = {
-            "fixed_spread_points": fixed_spread,
-            "metrics": report.metrics(),
-        }
+        results[label] = {"cost_model": asdict(scenario), "metrics": report.metrics()}
     _write_json(output_directory / "sensitivity_study.json", results)
     return results
 
@@ -204,7 +208,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-directory", default=REPO_ROOT / "research" / "reports", type=Path)
     parser.add_argument("--study-start", default="2022-11-23")
     parser.add_argument("--study-end", default="2026-11-23")
+    parser.add_argument("--commission-per-lot", type=float, default=0.0,
+                        help="USD por lote, ida y vuelta")
+    parser.add_argument("--slippage-points", type=float, default=0.0)
+    parser.add_argument("--swap-file", type=Path)
     args = parser.parse_args(argv)
+    costs = CostModel(commission_per_lot=args.commission_per_lot, slippage_points=args.slippage_points,
+                      swaps=load_swap_file(args.swap_file) if args.swap_file else {})
     study_start = datetime.fromisoformat(args.study_start).replace(tzinfo=UTC)
     study_end = datetime.fromisoformat(args.study_end).replace(tzinfo=UTC)
 
@@ -215,11 +225,11 @@ def main(argv: list[str] | None = None) -> int:
         "total_r", "max_drawdown_percent")}, indent=2, default=str))
 
     print("\n== Estudio extendido (4 años, 7 pares) ==")
-    extended = run_extended_study(args.csv_directory, args.output_directory, study_start, study_end)
+    extended = run_extended_study(args.csv_directory, args.output_directory, study_start, study_end, costs)
     print(json.dumps(extended["by_pair"], indent=2, default=str))
 
     print("\n== Sensibilidad a costes ==")
-    run_sensitivity_study(args.csv_directory, args.output_directory, study_start, study_end)
+    run_sensitivity_study(args.csv_directory, args.output_directory, study_start, study_end, costs)
 
     return 0
 
